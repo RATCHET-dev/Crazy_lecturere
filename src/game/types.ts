@@ -44,7 +44,10 @@ export type ItemId =
   | 'eco_ledger_clue_3'
   | 'his_doc_ledger'
   | 'his_doc_blueprint'
-  | 'his_doc_memo';
+  | 'his_doc_memo'
+  | 'merit_seal_1'
+  | 'merit_seal_2'
+  | 'merit_seal_3';
 
 export type MissionType =
   | 'classic'
@@ -85,10 +88,11 @@ export interface MissionChoiceOption {
   id: string;
   label: string;
   detail: string;
+  disabled?: boolean;
 }
 
 export interface MissionChoiceModalState {
-  kind: 'l4_ally' | 'l7_confront' | 'l9_vote';
+  kind: 'l4_ally' | 'l7_confront' | 'l9_vote' | 'l11_final_choice';
   title: string;
   subtitle: string;
   options: MissionChoiceOption[];
@@ -125,6 +129,10 @@ export interface MissionDef {
   voteInteractableId?: string;
   // L10 The Archive: 3 Principal Merit documents
   archiveDocItemIds?: ItemId[];
+  // L11 Boss Phases: 3 Merit Seals + Master Breaker + Phase 3 escape countdown
+  sealItemIds?: ItemId[];
+  masterBreakerId?: string;
+  phase3Seconds?: Record<DifficultyLevel, number>;
 }
 
 export interface InventoryItem {
@@ -353,7 +361,26 @@ export interface GameHudSnapshot {
   rolling: boolean;
   grounded: boolean;
   surface: SurfaceMaterial;
-  endingKind: 'freedom_ch1' | 'caught' | 'race_timeout' | null;
+  endingKind:
+    | 'freedom_ch1'
+    | 'graduate_quiet'
+    | 'expose_merit'
+    | 'caught'
+    | 'race_timeout'
+    | null;
+  endingTitle?: string;
+  endingSummary?: string;
+  bossPhase?: 1 | 2 | 3;
+  bossPhaseBanner?: string | null;
+  sealsCollected?: number;
+  sealsTotal?: number;
+  bossCheckpointPhase?: 1 | 2 | 3;
+  bossSecondChanceUsed?: boolean;
+  bossInvulnActive?: boolean;
+  bossLockerWarningSeconds?: number | null;
+  bossSlowedSeconds?: number;
+  bossTelegraphActive?: boolean;
+  bossBatteryShockReady?: boolean;
   tutorial?: {
     completedCount: number;
     totalCount: number;

@@ -8,6 +8,7 @@ interface GameModalsProps {
   showConfessionals?: boolean;
   onResume: () => void;
   onRestart: () => void;
+  onRetryCheckpoint?: (checkpointPhase: 1 | 2 | 3) => void;
   onNextLevel: () => void;
   onMainMenu: () => void;
 }
@@ -18,6 +19,7 @@ export function GameModals({
   showConfessionals = true,
   onResume,
   onRestart,
+  onRetryCheckpoint,
   onNextLevel,
   onMainMenu,
 }: GameModalsProps) {
@@ -44,29 +46,39 @@ export function GameModals({
         <div className="space-y-2">
           <div className="text-xs font-mono text-[#d99b43]">
             {isVictory
-              ? hud.levelId === 0
-                ? 'ORIENTATION COMPLETE · SAFE TUTORIAL'
-                : `${levelDef.shortCode} OF ${hud.totalLevels} COMPLETE · ${levelDef.gimmickTag}`
+              ? hud.endingKind === 'expose_merit'
+                ? 'BROADCAST ENDING · PROJECT MERIT EXPOSED'
+                : hud.endingKind === 'graduate_quiet'
+                  ? 'QUIET GRADUATION ENDING · GRAD-500'
+                  : hud.levelId === 0
+                    ? 'ORIENTATION COMPLETE · SAFE TUTORIAL'
+                    : `${levelDef.shortCode} OF ${hud.totalLevels} COMPLETE · ${levelDef.gimmickTag}`
               : isRaceTimeout
-                ? `${levelDef.shortCode} · ${lecturerDef.courseCode} ELIMINATION BELL`
+                ? `${levelDef.shortCode} · ${lecturerDef.courseCode} ${
+                    hud.bossPhase === 3 ? 'FINAL EXAM TIMEOUT' : 'ELIMINATION BELL'
+                  }`
                 : isCaught
                   ? `${levelDef.shortCode} · ${lecturerDef.courseCode} DETENTION`
                   : `${levelDef.shortCode} · GAME PAUSED`}
           </div>
           <h2 className="font-serif text-3xl font-semibold text-[#efece6]">
             {isVictory
-              ? levelDef.victoryTitle
+              ? hud.endingTitle ?? levelDef.victoryTitle
               : isRaceTimeout
-                ? 'Eliminated at the Bell'
+                ? hud.bossPhase === 3
+                  ? 'Sanctum Lockdown Sealed'
+                  : 'Eliminated at the Bell'
                 : isCaught
                   ? `Caught by ${lecturerDef.shortName}`
                   : 'Class Suspended'}
           </h2>
           <p className="text-sm text-[#b8c0c8] leading-relaxed">
             {isVictory
-              ? levelDef.victorySummary
+              ? hud.endingSummary ?? levelDef.victorySummary
               : isRaceTimeout
-                ? 'The Elimination Bell sounded before you crossed the South Exit! Throw a Paper Airplane to stall Victor and vault the desk bridge.'
+                ? hud.bossPhase === 3
+                  ? 'The 45-second Final Exam clock expired before you crossed the South Exit! Retry from Phase 3 Checkpoint and use [Q] Plane or Pulse to clear Blackwood.'
+                  : 'The Elimination Bell sounded before you crossed the South Exit! Throw a Paper Airplane to stall Victor and vault the desk bridge.'
                 : isCaught
                   ? `“${lecturerDef.lines.caught}”`
                   : `Tip: ${levelDef.crazyTwist} (Hunter: ${lecturerDef.name})`}
@@ -164,6 +176,19 @@ export function GameModals({
             >
               Next: {nextLevelDef.shortCode} · {nextLecturerDef.shortName}
             </button>
+          ) : isCaught &&
+            hud.bossCheckpointPhase &&
+            hud.bossCheckpointPhase > 1 &&
+            onRetryCheckpoint ? (
+            <button
+              type="button"
+              data-start="true"
+              data-testid="retry-boss-checkpoint-btn"
+              onClick={() => onRetryCheckpoint(hud.bossCheckpointPhase!)}
+              className="flex-1 px-4 py-2.5 text-sm font-semibold rounded-md bg-[#d99b43] text-[#0e1114] hover:bg-[#e5aa54] transition-colors cursor-pointer whitespace-nowrap"
+            >
+              Retry Phase {hud.bossCheckpointPhase} Checkpoint
+            </button>
           ) : (
             <button
               type="button"
@@ -175,13 +200,18 @@ export function GameModals({
             </button>
           )}
 
-          {(phase === 'paused' || (isVictory && hasNextLevel)) && (
+          {(phase === 'paused' ||
+            (isVictory && hasNextLevel) ||
+            (isCaught &&
+              hud.bossCheckpointPhase !== undefined &&
+              hud.bossCheckpointPhase > 1 &&
+              Boolean(onRetryCheckpoint))) && (
             <button
               type="button"
               onClick={onRestart}
               className="px-4 py-2.5 text-sm font-medium rounded-md border border-white/15 text-[#efece6] hover:border-white/35 transition-colors cursor-pointer whitespace-nowrap"
             >
-              Restart
+              {isCaught ? 'Restart Boss' : 'Restart'}
             </button>
           )}
 

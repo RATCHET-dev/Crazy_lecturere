@@ -71,6 +71,25 @@ export interface MissionRuntimeState {
   // L10 The Archive: 3 Principal Merit documents + 0-beam-hit bonus
   collectedDocIds: ItemId[];
   beamHitsL10: number;
+  // L11 Boss Phases: 3 Merit Seals -> The Hunt (Breaker) -> 45s Escape & Final Choice
+  bossPhase: 1 | 2 | 3;
+  collectedSealIds: ItemId[];
+  masterBreakerThrown: boolean;
+  phase3SecondsRemaining: number | null;
+  phase3Expired: boolean;
+  bossPhaseBanner: string | null;
+  bossPhaseBannerTimer: number;
+  bossCheckpointPhase: 1 | 2 | 3;
+  bossSecondChanceUsed: boolean;
+  bossInvulnTimer: number;
+  bossSlowTimer: number;
+  bossLockerHideTimer: number;
+  bossLockerWarningEmitted: boolean;
+  bossBatteryPulseCooldown: number;
+  bossAllyAssistTimer: number;
+  bossAllyAssistIndex: number;
+  bossEndingChoice: 'graduate_quiet' | 'expose_merit' | null;
+  savedTrustFlags: TrustFlags;
   activeChoiceModal: MissionChoiceModalState | null;
   // Persistent trust flags produced during this run
   pendingTrustFlags: Partial<TrustFlags>;
@@ -103,6 +122,10 @@ export interface MissionStepResult {
   botDecoyAt?: { x: number; z: number } | null;
   helperBotNoiseRadius?: number;
   solitaryWarning: boolean;
+  forceLockerEject?: boolean;
+  triggerBossAlarmPulse?: boolean;
+  triggerBossTelegraph?: boolean;
+  bossBatteryDelta?: number;
 }
 
 export interface MissionInteractResult {
@@ -162,7 +185,7 @@ const AUDIT_CLUE_TEMPLATES: Record<
 export function createMissionRuntime(
   level: LevelDef,
   difficulty: DifficultyLevel,
-  _trustFlags: TrustFlags = {},
+  trustFlags: TrustFlags = {},
   runNonce = 0,
 ): MissionRuntimeState {
   const mission = level.mission ?? null;
@@ -174,6 +197,7 @@ export function createMissionRuntime(
   const botStart = mission?.botPatrolPath?.[0];
   const suspectPool = (mission?.suspectNpcIds?.length ? mission.suspectNpcIds : AUDIT_SUSPECTS) as NpcId[];
   const traitorNpcId = suspectPool[Math.abs(runNonce) % suspectPool.length];
+  const isBoss = mission?.type === 'boss_phases';
 
   return {
     levelId: level.id,
@@ -229,6 +253,24 @@ export function createMissionRuntime(
     planeDistractedInL9: false,
     collectedDocIds: [],
     beamHitsL10: 0,
+    bossPhase: 1,
+    collectedSealIds: [],
+    masterBreakerThrown: false,
+    phase3SecondsRemaining: null,
+    phase3Expired: false,
+    bossPhaseBanner: isBoss ? 'PHASE 1: THE SANCTUM' : null,
+    bossPhaseBannerTimer: isBoss ? 3.5 : 0,
+    bossCheckpointPhase: 1,
+    bossSecondChanceUsed: false,
+    bossInvulnTimer: 0,
+    bossSlowTimer: 0,
+    bossLockerHideTimer: 0,
+    bossLockerWarningEmitted: false,
+    bossBatteryPulseCooldown: 0,
+    bossAllyAssistTimer: isBoss ? 8.5 : 0,
+    bossAllyAssistIndex: 0,
+    bossEndingChoice: null,
+    savedTrustFlags: { ...trustFlags },
     activeChoiceModal: null,
     pendingTrustFlags: {},
   };
@@ -325,6 +367,333 @@ export function buildL9VoteModal(): MissionChoiceModalState {
           'Earn +35 Integrity Merit & keep Victor indebted for the Finale — but Coker hears your defiance!',
       },
     ],
+  };
+}
+
+export interface BossEndingEvaluation {
+  exposeUnlocked: boolean;
+  allyBackingCount: number;
+  allyLabels: string[];
+  graduateTitle: string;
+  graduateDetail: string;
+  graduateSummary: string;
+  exposeTitle: string;
+  exposeDetail: string;
+  exposeSummary: string;
+}
+
+export function evaluateBossFinalEnding(
+  totalMerit: number,
+  trustFlags: TrustFlags = {},
+): BossEndingEvaluation {
+  const allyLabels: string[] = [];
+  if (trustFlags.l4Ally === 'bako') allyLabels.push('Mr. Bako (Security Relay)');
+  if (trustFlags.l4Ally === 'daniel') allyLabels.push('Daniel Okafor (Tech Witness)');
+  if (trustFlags.l5BotReprogrammed) allyLabels.push('Ally Repair-Bot (Lab Telemetry)');
+  if (trustFlags.l9VictorSpared) allyLabels.push('Victor Adebayo (Testimony)');
+
+  const allyBackingCount = allyLabels.length;
+  const exposeUnlocked = totalMerit >= 100 || allyBackingCount >= 1;
+
+  const graduateTitle =
+    totalMerit >= 180
+      ? 'VALEDICTORIAN QUIET GRADUATION'
+      : 'GRADUATED FROM BLACKWOOD UNIVERSITY';
+  const graduateDetail =
+    totalMerit >= 180
+      ? `Walk out quietly with ${totalMerit} Merit & full Honors—leaving Project Merit sealed in the Sanctum.`
+      : `Slip out into the night with your diploma (${totalMerit} Merit) and leave Blackwood’s secrets behind.`;
+  const graduateSummary =
+    totalMerit >= 180
+      ? `You walked through the Sanctum Gate with ${totalMerit} Merit Points and your Honors Diploma sealed—though Principal Blackwood’s Project Merit servers remain locked behind the iron doors.`
+      : `You escaped Principal Chief O. Blackwood’s Sanctum and claimed your graduation (${totalMerit} Merit Points), choosing quiet freedom over blowing open the Blackwood archives.`;
+
+  const exposeTitle = 'PROJECT MERIT EXPOSED WORLDWIDE!';
+  const exposeDetail = exposeUnlocked
+    ? `Broadcast Dr. Musa’s Archive proof + ${
+        allyBackingCount > 0
+          ? `${allyBackingCount} saved witness channel${allyBackingCount > 1 ? 's' : ''} (${allyLabels.join(', ')})`
+          : `${totalMerit} Merit authority`
+      } across the entire campus network!`
+    : `LOCKED — Needs 100+ Merit Points (currently ${totalMerit}) or at least 1 saved ally/bot witness to override Blackwood’s broadcast jammer.`;
+  const exposeSummary =
+    allyBackingCount >= 2
+      ? `LIVE CAMPUS BROADCAST! With ${totalMerit} Merit Points and ${allyLabels.join(' + ')} backing Dr. Musa’s Archive files, you exposed Project Merit across every screen in Nigeria and shattered Principal Blackwood’s lockdown forever!`
+      : `PROJECT MERIT EXPOSED! Using Dr. Musa’s Archive evidence and your ${totalMerit} Merit clearance${
+          allyBackingCount === 1 ? ` backed by ${allyLabels[0]}` : ''
+        }, you hijacked the Sanctum transmitter and freed Blackwood’s students forever!`;
+
+  return {
+    exposeUnlocked,
+    allyBackingCount,
+    allyLabels,
+    graduateTitle,
+    graduateDetail,
+    graduateSummary,
+    exposeTitle,
+    exposeDetail,
+    exposeSummary,
+  };
+}
+
+export function buildL11FinalChoiceModal(
+  totalMerit: number,
+  trustFlags: TrustFlags = {},
+): MissionChoiceModalState {
+  const evalRes = evaluateBossFinalEnding(totalMerit, trustFlags);
+  return {
+    kind: 'l11_final_choice',
+    title: 'GRAD-500 · THE FINAL CHOICE',
+    subtitle:
+      evalRes.allyBackingCount > 0
+        ? `Gate unlocked! Saved witnesses online: ${evalRes.allyLabels.join(', ')}. Choose your ending:`
+        : `Gate unlocked (${totalMerit} Merit Points)! Choose how your Blackwood story ends:`,
+    options: [
+      {
+        id: 'graduate_quiet',
+        label: 'GRADUATE (Quiet Ending)',
+        detail: evalRes.graduateDetail,
+      },
+      {
+        id: 'expose_merit',
+        label: 'EXPOSE PROJECT MERIT (Broadcast Ending)',
+        detail: evalRes.exposeDetail,
+        disabled: !evalRes.exposeUnlocked,
+      },
+    ],
+  };
+}
+
+export function activateBossMasterBreaker(
+  state: MissionRuntimeState,
+  difficulty: DifficultyLevel,
+): {
+  handled: boolean;
+  meritDelta: number;
+  toastSpeaker: string;
+  toastText: string;
+  lecturerLine: string;
+} {
+  if (state.mission?.type !== 'boss_phases') {
+    return { handled: false, meritDelta: 0, toastSpeaker: '', toastText: '', lecturerLine: '' };
+  }
+  if (state.bossPhase === 1) {
+    const collected = state.collectedSealIds.length;
+    const total = state.mission.sealItemIds?.length ?? 3;
+    return {
+      handled: true,
+      meritDelta: 0,
+      toastSpeaker: `BREAKER LOCKED · SEALS ${collected}/${total}`,
+      toastText: `Master Breaker is sealed during Phase 1! Collect all ${total} Merit Seals first!`,
+      lecturerLine: '',
+    };
+  }
+  if (state.masterBreakerThrown) {
+    return {
+      handled: true,
+      meritDelta: 0,
+      toastSpeaker: 'EXIT GATE ALREADY OPEN',
+      toastText: 'Sprint South to the Graduation Courtyard Gate before the timer hits 0:00!',
+      lecturerLine: '',
+    };
+  }
+
+  const seconds =
+    state.mission.phase3Seconds?.[difficulty] ??
+    state.mission.phase3Seconds?.standard ??
+    45;
+  state.masterBreakerThrown = true;
+  state.primaryComplete = true;
+  state.bossPhase = 3;
+  state.bossCheckpointPhase = 3;
+  state.phase3SecondsRemaining = seconds;
+  state.bossPhaseBanner = 'PHASE 3: THE FINAL EXAM';
+  state.bossPhaseBannerTimer = 4.2;
+  const meritDelta = awardRunMerit(state, 'l11_master_breaker', 35);
+
+  return {
+    handled: true,
+    meritDelta,
+    toastSpeaker: 'MASTER BREAKER THROWN! · PHASE 3',
+    toastText: `Graduation Gate unlocked! You have ${seconds}s to cross the 5-beam Sanctum and reach the South Exit!`,
+    lecturerLine: `${seconds} SECONDS! ZERO MERCY!`,
+  };
+}
+
+export function applyBossSlowTool(state: MissionRuntimeState, durationSec: number): void {
+  if (state.mission?.type !== 'boss_phases' || durationSec <= 0) return;
+  state.bossSlowTimer = Math.max(state.bossSlowTimer, durationSec);
+}
+
+export function triggerBossBatteryDistraction(
+  state: MissionRuntimeState,
+  currentBattery: number,
+  playerX: number,
+  playerZ: number,
+): {
+  triggered: boolean;
+  batteryCost: number;
+  meritDelta: number;
+  decoyTarget?: { x: number; z: number };
+  toastSpeaker: string;
+  toastText: string;
+} {
+  if (state.mission?.type !== 'boss_phases') {
+    return {
+      triggered: false,
+      batteryCost: 0,
+      meritDelta: 0,
+      toastSpeaker: '',
+      toastText: '',
+    };
+  }
+  if (state.bossBatteryPulseCooldown > 0) {
+    return {
+      triggered: false,
+      batteryCost: 0,
+      meritDelta: 0,
+      toastSpeaker: 'ARC PULSE RECHARGING',
+      toastText: `Battery Distraction ready in ${Math.ceil(state.bossBatteryPulseCooldown)}s.`,
+    };
+  }
+  if (currentBattery < 20) {
+    return {
+      triggered: false,
+      batteryCost: 0,
+      meritDelta: 0,
+      toastSpeaker: 'LOW BATTERY',
+      toastText: 'Need at least 20% Flashlight Battery to trigger a Sanctum Arc Distraction!',
+    };
+  }
+
+  state.bossBatteryPulseCooldown = 7.0;
+  applyBossSlowTool(state, 4.2);
+  const meritDelta = awardRunMerit(state, 'l11_battery_pulse', 12);
+  const decoyTarget = {
+    x: playerX >= 0 ? -7.6 : 7.6,
+    z: playerZ >= 0 ? -4.5 : 4.5,
+  };
+  return {
+    triggered: true,
+    batteryCost: 20,
+    meritDelta,
+    decoyTarget,
+    toastSpeaker: 'BATTERY ARC DISTRACTION! (-20% BATTERY)',
+    toastText: 'Torch overload staggered Principal Blackwood for 4 seconds—move!',
+  };
+}
+
+export function handleBossSecondChanceCatch(
+  state: MissionRuntimeState,
+  playerX: number,
+  playerZ: number,
+  principalX: number,
+  principalZ: number,
+  colliders: LevelDef['colliders'],
+  bounds = WORLD_BOUNDS,
+): { saved: boolean; knockX: number; knockZ: number } {
+  if (
+    state.mission?.type !== 'boss_phases' ||
+    state.bossPhase !== 3 ||
+    state.bossSecondChanceUsed
+  ) {
+    return { saved: false, knockX: playerX, knockZ: playerZ };
+  }
+
+  state.bossSecondChanceUsed = true;
+  state.bossInvulnTimer = 2.0;
+  if (state.bonusStatus === 'active') {
+    state.bonusStatus = 'failed';
+  }
+
+  let dx = playerX - principalX;
+  let dz = playerZ - principalZ;
+  const dist = Math.hypot(dx, dz);
+  if (dist < 0.05) {
+    dx = 0;
+    dz = 1;
+  } else {
+    dx /= dist;
+    dz /= dist;
+  }
+  const desiredX = playerX + dx * 3.6;
+  const desiredZ = playerZ + dz * 3.6;
+  const slid = resolvePlayerCollision(desiredX, desiredZ, 0.42, colliders, undefined, bounds);
+  return { saved: true, knockX: slid.x, knockZ: slid.z };
+}
+
+export function applyBossCheckpointState(
+  state: MissionRuntimeState,
+  checkpointPhase: 1 | 2 | 3,
+  difficulty: DifficultyLevel,
+): {
+  spawnX: number;
+  spawnZ: number;
+  principalX: number;
+  principalZ: number;
+  collectedSealIds: ItemId[];
+} {
+  state.bossCheckpointPhase = checkpointPhase;
+  state.bossSlowTimer = 0;
+  state.bossLockerHideTimer = 0;
+  state.bossLockerWarningEmitted = false;
+  state.bossBatteryPulseCooldown = 0;
+
+  if (checkpointPhase === 3) {
+    const secs =
+      state.mission?.phase3Seconds?.[difficulty] ??
+      state.mission?.phase3Seconds?.standard ??
+      45;
+    state.bossPhase = 3;
+    state.collectedSealIds = ['merit_seal_1', 'merit_seal_2', 'merit_seal_3'];
+    state.masterBreakerThrown = true;
+    state.primaryComplete = true;
+    state.phase3SecondsRemaining = secs;
+    state.phase3Expired = false;
+    state.bossPhaseBanner = 'CHECKPOINT · PHASE 3: THE FINAL EXAM';
+    state.bossPhaseBannerTimer = 3.8;
+    state.bossSecondChanceUsed = false;
+    state.bossInvulnTimer = 1.5;
+    return {
+      spawnX: -8.6,
+      spawnZ: -5.6,
+      principalX: 6.2,
+      principalZ: -8.2,
+      collectedSealIds: [...state.collectedSealIds],
+    };
+  }
+
+  if (checkpointPhase === 2) {
+    state.bossPhase = 2;
+    state.collectedSealIds = ['merit_seal_1', 'merit_seal_2', 'merit_seal_3'];
+    state.masterBreakerThrown = false;
+    state.primaryComplete = false;
+    state.phase3SecondsRemaining = null;
+    state.phase3Expired = false;
+    state.bossPhaseBanner = 'CHECKPOINT · PHASE 2: THE HUNT';
+    state.bossPhaseBannerTimer = 3.8;
+    return {
+      spawnX: 0,
+      spawnZ: -6.8,
+      principalX: -7.5,
+      principalZ: 6.2,
+      collectedSealIds: [...state.collectedSealIds],
+    };
+  }
+
+  state.bossPhase = 1;
+  state.collectedSealIds = [];
+  state.masterBreakerThrown = false;
+  state.primaryComplete = false;
+  state.phase3SecondsRemaining = null;
+  state.bossPhaseBanner = 'PHASE 1: THE SANCTUM';
+  state.bossPhaseBannerTimer = 3.5;
+  return {
+    spawnX: 0,
+    spawnZ: 9.6,
+    principalX: 0,
+    principalZ: -8.6,
+    collectedSealIds: [],
   };
 }
 
@@ -593,6 +962,27 @@ export function resolveMissionChoice(
     };
   }
 
+  if (modal.kind === 'l11_final_choice') {
+    const choice: 'graduate_quiet' | 'expose_merit' =
+      optionId === 'expose_merit' ? 'expose_merit' : 'graduate_quiet';
+    state.bossEndingChoice = choice;
+    const meritBonus =
+      choice === 'expose_merit' ? awardRunMerit(state, 'l11_expose_bonus', 35) : 0;
+    return {
+      handled: true,
+      correct: true,
+      meritDelta: meritBonus,
+      toastSpeaker:
+        choice === 'expose_merit'
+          ? 'PROJECT MERIT BROADCASTING LIVE!'
+          : 'GRADUATION SEALED',
+      toastText:
+        choice === 'expose_merit'
+          ? 'You triggered the Sanctum Broadcast Array! Project Merit is exposed across Nigeria!'
+          : 'You stepped cleanly through the Grand Graduation Gate.',
+    };
+  }
+
   return { handled: false, meritDelta: 0 };
 }
 
@@ -816,6 +1206,47 @@ export function handleMissionInteract(
       lecturerAlertLine: done
         ? 'THE ARCHIVE IS OPEN... TAKE THE TRUTH INTO THE PRINCIPAL’S SANCTUM AND SURVIVE!'
         : undefined,
+      meritDelta,
+    };
+  }
+
+  // L11 Boss Phase 1: Collect 3 Merit Seals (each triggers an alarm drawing Principal to investigate)
+  if (
+    mission.type === 'boss_phases' &&
+    mission.sealItemIds &&
+    interactable.itemId &&
+    mission.sealItemIds.includes(interactable.itemId)
+  ) {
+    if (!state.collectedSealIds.includes(interactable.itemId)) {
+      state.collectedSealIds.push(interactable.itemId);
+    }
+    const total = mission.sealItemIds.length;
+    const count = state.collectedSealIds.length;
+    const meritDelta = awardRunMerit(state, `seal_${interactable.itemId}`, 25);
+    const allSeals = count >= total;
+
+    if (allSeals && state.bossPhase === 1) {
+      state.bossPhase = 2;
+      state.bossCheckpointPhase = 2;
+      state.bossPhaseBanner = 'PHASE 2: THE HUNT';
+      state.bossPhaseBannerTimer = 4.2;
+      return {
+        handled: true,
+        hideInteractableId: interactable.id,
+        toastSpeaker: 'PHASE 2: THE HUNT!',
+        toastText:
+          'All 3 Merit Seals claimed! Full Sanctum Lockdown—sprint to the West Master Breaker! Lockers only hold 3s!',
+        lecturerAlertLine: 'LOCKDOWN! RUN ALL YOU WANT!',
+        meritDelta,
+      };
+    }
+
+    return {
+      handled: true,
+      hideInteractableId: interactable.id,
+      toastSpeaker: `MERIT SEAL ${count}/${total} · ALARM!`,
+      toastText: `Seal alarm triggered! Principal Blackwood is investigating this pedestal (${count}/${total}).`,
+      lecturerAlertLine: 'WHO TOUCHED MY MERIT SEAL?!',
       meritDelta,
     };
   }
@@ -1110,6 +1541,121 @@ export function stepMissionRuntime(
     state.bonusStatus = 'failed';
   }
 
+  // L11 Boss Phases: Security Patrol Bot, Phase 2 Hunt Locker Limit (3s), Phase 3 Escape Countdown, Saved Ally Assists
+  if (mission.type === 'boss_phases') {
+    if (state.bossPhaseBannerTimer > 0) {
+      state.bossPhaseBannerTimer = Math.max(0, state.bossPhaseBannerTimer - ctx.dt);
+      if (state.bossPhaseBannerTimer === 0) state.bossPhaseBanner = null;
+    }
+    if (state.bossInvulnTimer > 0) {
+      state.bossInvulnTimer = Math.max(0, state.bossInvulnTimer - ctx.dt);
+    }
+    if (state.bossSlowTimer > 0) {
+      state.bossSlowTimer = Math.max(0, state.bossSlowTimer - ctx.dt);
+    }
+    if (state.bossBatteryPulseCooldown > 0) {
+      state.bossBatteryPulseCooldown = Math.max(0, state.bossBatteryPulseCooldown - ctx.dt);
+    }
+
+    // Sanctum Security Robots patrol corridors & emit noisy pings
+    if (mission.botPatrolPath && mission.botPatrolPath.length > 0) {
+      if (state.botAlertCooldown > 0) {
+        state.botAlertCooldown = Math.max(0, state.botAlertCooldown - ctx.dt);
+      }
+      const wp = mission.botPatrolPath[state.botWaypointIdx % mission.botPatrolPath.length];
+      const dx = wp.x - state.botX;
+      const dz = wp.z - state.botZ;
+      const distWp = Math.hypot(dx, dz);
+      const botSpeed =
+        (ctx.difficulty === 'relaxed' ? 2.1 : ctx.difficulty === 'honors' ? 2.9 : 2.5) *
+        (state.bossPhase >= 2 ? 1.15 : 1.0);
+      if (distWp <= 0.25) {
+        state.botWaypointIdx = (state.botWaypointIdx + 1) % mission.botPatrolPath.length;
+      } else {
+        const step = Math.min(distWp, botSpeed * ctx.dt);
+        state.botX += (dx / distWp) * step;
+        state.botZ += (dz / distWp) * step;
+        state.botYaw = Math.atan2(dx, dz);
+      }
+      const distPlayer = Math.hypot(ctx.playerX - state.botX, ctx.playerZ - state.botZ);
+      if (!ctx.playerHidden && distPlayer <= 3.6 && state.botAlertCooldown <= 0) {
+        state.botAlertCooldown = 6.0;
+        result.forceAlertSpike = 22;
+        result.triggerBossTelegraph = true;
+        result.toastSpeaker = 'SANCTUM SECURITY BOT!';
+        result.toastText = 'Patrol bot siren tripped! Keep moving or throw a [Q] Paper Plane!';
+        result.lecturerLine = 'SECURITY TELEMETRY LOCKED! CONVERGING!';
+      }
+    }
+
+    // Saved Allies Help in Phase 1 & Phase 2 (Bako/Daniel, L5 Bot, L9 Victor if spared)
+    const availableAssists: Array<'bako' | 'daniel' | 'bot' | 'victor'> = [];
+    if (state.savedTrustFlags.l4Ally === 'bako') availableAssists.push('bako');
+    if (state.savedTrustFlags.l4Ally === 'daniel') availableAssists.push('daniel');
+    if (state.savedTrustFlags.l5BotReprogrammed) availableAssists.push('bot');
+    if (state.savedTrustFlags.l9VictorSpared) availableAssists.push('victor');
+
+    if (availableAssists.length > 0 && state.bossPhase <= 2) {
+      state.bossAllyAssistTimer -= ctx.dt;
+      if (state.bossAllyAssistTimer <= 0) {
+        state.bossAllyAssistTimer = 15.0;
+        const picked = availableAssists[state.bossAllyAssistIndex % availableAssists.length];
+        state.bossAllyAssistIndex += 1;
+        applyBossSlowTool(state, 2.8);
+        if (picked === 'bako') {
+          result.botDecoyAt = { x: 9.2, z: -6.0 };
+          result.toastSpeaker = 'ALLY ASSIST · MR. BAKO';
+          result.toastText = 'Bako jammed the East Sanctum speaker—Principal slowed & distracted!';
+        } else if (picked === 'daniel') {
+          result.bossBatteryDelta = 18;
+          result.toastSpeaker = 'ALLY ASSIST · DANIEL';
+          result.toastText = 'Daniel’s relay boosted +18% Battery & slowed Blackwood’s tracker!';
+        } else if (picked === 'bot') {
+          result.botDecoyAt = { x: -8.2, z: 3.5 };
+          result.toastSpeaker = 'ALLY ASSIST · L5 REPAIR-BOT';
+          result.toastText = 'Your reprogrammed Repair-Bot fired a decoy chirp in the West corridor!';
+        } else {
+          result.botDecoyAt = { x: 7.4, z: 5.5 };
+          result.toastSpeaker = 'ALLY ASSIST · VICTOR';
+          result.toastText = 'Victor owes you from L9—he blew an airhorn to slow Principal Blackwood!';
+        }
+      }
+    }
+
+    // Phase 2 & 3 Locker Limit (~3 seconds before Principal drags the locker door open!)
+    if (state.bossPhase >= 2 && ctx.playerHidden) {
+      state.bossLockerHideTimer += ctx.dt;
+      if (state.bossLockerHideTimer >= 1.8 && !state.bossLockerWarningEmitted) {
+        state.bossLockerWarningEmitted = true;
+        result.triggerBossTelegraph = true;
+        result.toastSpeaker = 'LOCKER SHAKING!';
+        result.toastText = 'Principal Blackwood heard your locker latch—GET OUT BEFORE HE RIPS IT OPEN!';
+      }
+      if (state.bossLockerHideTimer >= 3.0) {
+        state.bossLockerHideTimer = 0;
+        state.bossLockerWarningEmitted = false;
+        result.forceLockerEject = true;
+        result.forceAlertSpike = 35;
+        result.lecturerLine = 'NO LOCKER HIDES YOU NOW!';
+      }
+    } else {
+      state.bossLockerHideTimer = 0;
+      state.bossLockerWarningEmitted = false;
+    }
+
+    // Phase 3 Escape Countdown
+    if (state.bossPhase === 3 && state.phase3SecondsRemaining !== null && !state.phase3Expired) {
+      state.phase3SecondsRemaining = Math.max(0, state.phase3SecondsRemaining - ctx.dt);
+      if (state.phase3SecondsRemaining === 0) {
+        state.phase3Expired = true;
+        result.triggerRaceFail = true;
+        result.triggerBell = true;
+        result.lecturerLine = 'FINAL EXAM TIME EXPIRED!';
+        return result;
+      }
+    }
+  }
+
   // L1: Bonus status mirrors 0 alerts cleanly
   if (
     mission.type === 'classic' &&
@@ -1206,6 +1752,23 @@ export function isExitAllowedByMission(
     };
   }
 
+  if (mission?.type === 'boss_phases') {
+    const sealsNeeded = mission.sealItemIds?.length ?? 3;
+    if (state.bossPhase === 1 || state.collectedSealIds.length < sealsNeeded) {
+      return {
+        allowed: false,
+        blockedPrompt: `Exit Sealed — Claim Merit Seals (${state.collectedSealIds.length}/${sealsNeeded})`,
+      };
+    }
+    if (!state.masterBreakerThrown || state.bossPhase < 3) {
+      return {
+        allowed: false,
+        blockedPrompt: 'Exit Locked — Throw West Master Breaker (Phase 2)',
+      };
+    }
+    return { allowed: true };
+  }
+
   const needsPower = mission?.replacesPowerRestore ? false : level.requiresPowerRestore;
   if (needsPower && !powerRestored) {
     return {
@@ -1258,7 +1821,8 @@ export function computeMissionVictoryMerit(
     mission?.type === 'timed_race' ||
     mission?.type === 'find_traitor' ||
     mission?.type === 'escort' ||
-    mission?.type === 'find_clues';
+    mission?.type === 'find_clues' ||
+    mission?.type === 'boss_phases';
   if (mission && passiveCleanBonus && state.bonusStatus === 'active') {
     state.bonusStatus = 'complete';
     secondaryBonus = awardRunMerit(state, 'secondary_bonus', mission.bonusMeritReward);
@@ -1498,6 +2062,33 @@ export function getMissionHudSummary(
         : 'Documents 3/3 found — Grab Sanctum Bridge Key (North)!',
       progressBadge: `${needed}/${needed} DOCS`,
       raceSeconds: null,
+    };
+  }
+
+  // L11: Three-Phase Sanctum Boss
+  if (mission.type === 'boss_phases') {
+    const sealsNeeded = mission.sealItemIds?.length ?? 3;
+    const seals = state.collectedSealIds.length;
+    if (state.bossPhase === 1) {
+      return {
+        hudLine: `Phase 1 · Claim Merit Seals (${seals}/${sealsNeeded}) · Dodge Bots & Lasers`,
+        progressBadge: `MERIT SEALS ${seals}/${sealsNeeded}`,
+        raceSeconds: null,
+      };
+    }
+    if (state.bossPhase === 2) {
+      return {
+        hudLine: 'Phase 2 · THE HUNT! Slow Principal & flip West Master Breaker!',
+        progressBadge: `MERIT SEALS ${sealsNeeded}/${sealsNeeded} · HUNT`,
+        raceSeconds: null,
+      };
+    }
+    const secs =
+      state.phase3SecondsRemaining !== null ? Math.ceil(state.phase3SecondsRemaining) : null;
+    return {
+      hudLine: 'Phase 3 · Escape across 5 beams to South Gate before 0:00!',
+      progressBadge: state.bossSecondChanceUsed ? 'FINAL EXAM · 2ND CHANCE USED' : 'FINAL EXAM · 5 BEAMS',
+      raceSeconds: secs,
     };
   }
 

@@ -468,6 +468,7 @@ export default function App() {
           onMobileSprint={(sprinting) => engineHandleRef.current?.setMobileSprint(sprinting)}
           onJump={() => engineHandleRef.current?.triggerJump()}
           onRoll={() => engineHandleRef.current?.triggerRoll()}
+          onTriggerBossBatteryPulse={() => engineHandleRef.current?.triggerBossBatteryPulse()}
         />
       )}
 
@@ -477,6 +478,10 @@ export default function App() {
         showConfessionals={controlSettings.showConfessionals}
         onResume={() => setPhase('playing')}
         onRestart={handleRestart}
+        onRetryCheckpoint={(checkpointPhase) => {
+          engineHandleRef.current?.retryBossCheckpoint(checkpointPhase);
+          setPhase('playing');
+        }}
         onNextLevel={handleNextLevel}
         onMainMenu={() => {
           document.exitPointerLock?.();

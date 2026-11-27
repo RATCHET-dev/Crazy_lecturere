@@ -16,13 +16,19 @@ import {
   saveGameProgress,
 } from './saveSystem';
 import {
+  activateBossMasterBreaker,
+  applyBossCheckpointState,
+  applyBossSlowTool,
   applyMeritPenalty,
   awardRunMerit,
+  buildL11FinalChoiceModal,
   buildL4AllyChoiceModal,
   computeMissionVictoryMerit,
   createMissionRuntime,
+  evaluateBossFinalEnding,
   getConfessionalForLevel,
   getMissionHudSummary,
+  handleBossSecondChanceCatch,
   handleBreakerSequenceInteract,
   handleMissionInteract,
   isExitAllowedByMission,
@@ -32,7 +38,9 @@ import {
   resolveMissionChoice,
   stepMissionRuntime,
   toggleHelperBotPause,
+  triggerBossBatteryDistraction,
 } from './missions';
+import { PRINCIPAL_PHASE_LINES } from './lecturers';
 import {
   PLAYABLE_AVATARS,
   createPaperAirplane,
@@ -454,11 +462,13 @@ test('10 class levels + Principal finale have valid geometry, unique themes, and
       );
     }
 
-    // Must contain breaker, exit door, fuse, and exit key
+    // Must contain breaker and exit door; standard levels also have fuse and exit key
     assert.ok(lvl.interactables.some((it) => it.kind === 'breaker'), `Level ${lvl.id} missing breaker`);
     assert.ok(lvl.interactables.some((it) => it.kind === 'exit_door'), `Level ${lvl.id} missing exit_door`);
-    assert.ok(lvl.interactables.some((it) => it.itemId === 'breaker_fuse'), `Level ${lvl.id} missing fuse`);
-    assert.ok(lvl.interactables.some((it) => it.itemId === 'rear_exit_key'), `Level ${lvl.id} missing key`);
+    if (lvl.mission?.type !== 'boss_phases') {
+      assert.ok(lvl.interactables.some((it) => it.itemId === 'breaker_fuse'), `Level ${lvl.id} missing fuse`);
+      assert.ok(lvl.interactables.some((it) => it.itemId === 'rear_exit_key'), `Level ${lvl.id} missing key`);
+    }
   }
 
   assert.equal(classLecturerIds.size, 10, 'Expected 10 distinct class lecturers before Principal');
@@ -765,6 +775,8 @@ test('control settings persist and load separate phone touch & laptop sensitivit
   assert.equal(DEFAULT_CONTROL_SETTINGS.touchSensitivity, 0.75);
   assert.equal(DEFAULT_CONTROL_SETTINGS.lookSensitivity, 1.0);
   assert.equal(DEFAULT_CONTROL_SETTINGS.showConfessionals, true);
+  assert.equal(DEFAULT_CONTROL_SETTINGS.reduceScreenShake, false);
+  assert.equal(DEFAULT_CONTROL_SETTINGS.reduceFlashing, false);
 
   saveControlSettings(
     {
@@ -774,6 +786,8 @@ test('control settings persist and load separate phone touch & laptop sensitivit
       autoSprintJoystick: false,
       sprintToggleMode: true,
       showConfessionals: false,
+      reduceScreenShake: true,
+      reduceFlashing: true,
     },
     mockStorage,
   );
@@ -785,6 +799,8 @@ test('control settings persist and load separate phone touch & laptop sensitivit
   assert.equal(loaded.autoSprintJoystick, false);
   assert.equal(loaded.sprintToggleMode, true);
   assert.equal(loaded.showConfessionals, false);
+  assert.equal(loaded.reduceScreenShake, true);
+  assert.equal(loaded.reduceFlashing, true);
 });
 
 test('tutorial LVL 00 has safe open spawns/NPCs, required escape props, and progressive checklist steps', () => {
@@ -1728,6 +1744,250 @@ test('Stage 3 L10 THE ARCHIVE collects 3 Principal Merit docs, reveals Dr. Musa 
   const hitVictory = computeMissionVictoryMerit(s10Hit, 1, 2);
   assert.equal(hitVictory.secondaryBonus, 0);
 });
+
+test('Stage 4 L11 THE FINAL EXAM Phase 1->2->3 flow, +15% chase speed, 3s locker rip-open, battery pulse, and difficulty timers', () => {
+  const lvl11 = getLevelDef(11);
+  assert.equal(lvl11.mission?.type, 'boss_phases');
+  assert.equal(lvl11.hazardBeams.length, 5);
+  assert.ok(lvl11.confessionals?.start && lvl11.confessionals?.end);
+
+  const seals = lvl11.interactables.filter((i) => i.itemId?.startsWith('merit_seal_'));
+  assert.equal(seals.length, 3);
+
+  const s11 = createMissionRuntime(lvl11, 'standard');
+  assert.equal(s11.bossPhase, 1);
+  assert.equal(s11.bossCheckpointPhase, 1);
+  assert.equal(getMissionHudSummary(s11, lvl11, true, false, false).progressBadge, 'MERIT SEALS 0/3');
+
+  // Cannot throw Master Breaker during Phase 1
+  const lockedBrk = activateBossMasterBreaker(s11, 'standard');
+  assert.equal(s11.bossPhase, 1);
+  assert.ok(lockedBrk.toastSpeaker.includes('BREAKER LOCKED'));
+
+  // Claim Seals 1..2 trigger alarms; Seal 3 triggers Phase 2: THE HUNT
+  const r1 = handleMissionInteract(s11, seals[0], lvl11);
+  assert.equal(r1.handled, true);
+  assert.equal(s11.bossPhase, 1);
+  assert.ok(r1.toastSpeaker?.includes('ALARM'));
+
+  handleMissionInteract(s11, seals[1], lvl11);
+  assert.equal(s11.bossPhase, 1);
+
+  const r3 = handleMissionInteract(s11, seals[2], lvl11);
+  assert.equal(r3.handled, true);
+  assert.equal(s11.bossPhase, 2);
+  assert.equal(s11.bossCheckpointPhase, 2);
+  assert.equal(s11.bossPhaseBanner, 'PHASE 2: THE HUNT');
+  assert.equal(isExitAllowedByMission(s11, lvl11, true, false, false).allowed, false);
+
+  // Phase 2+ hiding in locker triggers ~1.8s warning and rips door open at 3.0s
+  const lockerSteps = stepMissionRuntime(s11, {
+    dt: 2.0,
+    playerX: 0,
+    playerZ: 0,
+    playerSprinting: false,
+    playerHidden: true,
+    grounded: true,
+    surface: 'carpet',
+    alertsTriggered: 0,
+    lockdownTriggered: true,
+    lecturerState: 'CHASE',
+    nearestAllyDistance: 20,
+    level: lvl11,
+    difficulty: 'standard',
+  });
+  assert.equal(lockerSteps.triggerBossTelegraph, true);
+  assert.equal(lockerSteps.forceLockerEject, undefined);
+
+  const lockerEject = stepMissionRuntime(s11, {
+    dt: 1.1,
+    playerX: 0,
+    playerZ: 0,
+    playerSprinting: false,
+    playerHidden: true,
+    grounded: true,
+    surface: 'carpet',
+    alertsTriggered: 0,
+    lockdownTriggered: true,
+    lecturerState: 'CHASE',
+    nearestAllyDistance: 20,
+    level: lvl11,
+    difficulty: 'standard',
+  });
+  assert.equal(lockerEject.forceLockerEject, true);
+  assert.ok((lockerEject.forceAlertSpike ?? 0) >= 30);
+
+  // Battery Arc Distraction slows Principal & deducts 20% battery
+  const pulseLow = triggerBossBatteryDistraction(s11, 10, 0, 0);
+  assert.equal(pulseLow.triggered, false);
+  const pulseOk = triggerBossBatteryDistraction(s11, 60, 2, -2);
+  assert.equal(pulseOk.triggered, true);
+  assert.equal(pulseOk.batteryCost, 20);
+  assert.ok(s11.bossSlowTimer >= 4.0);
+
+  // Master Breaker unlocks Phase 3 & scales countdown timer with difficulty
+  const brkRes = activateBossMasterBreaker(s11, 'honors');
+  assert.equal(brkRes.handled, true);
+  assert.equal(s11.bossPhase, 3);
+  assert.equal(s11.bossCheckpointPhase, 3);
+  assert.equal(s11.phase3SecondsRemaining, 36);
+  assert.equal(s11.bossPhaseBanner, 'PHASE 3: THE FINAL EXAM');
+  assert.equal(isExitAllowedByMission(s11, lvl11, true, true, false).allowed, true);
+
+  const s11Relaxed = createMissionRuntime(lvl11, 'relaxed');
+  for (const s of seals) handleMissionInteract(s11Relaxed, s, lvl11);
+  activateBossMasterBreaker(s11Relaxed, 'relaxed');
+  assert.equal(s11Relaxed.phase3SecondsRemaining, 55);
+
+  // stepMadukaAi Phase 2+ permanent chase moves faster than normal chase speed, and slowFactor slows him
+  const principalDef = getLecturerDef('principal');
+  const startBrain = { ...createMadukaBrain(), x: 0, z: -2.0, yaw: 0 };
+  const input = {
+    playerX: 0,
+    playerZ: 1.5,
+    playerCrouching: false,
+    playerHidden: false,
+    flashlightOn: true,
+    hallLit: true,
+    noiseRadius: 0,
+  };
+  const normalChase = stepMadukaAi(
+    { ...startBrain, aiState: 'CHASE', stateTimer: 5 },
+    input,
+    'standard',
+    0.05,
+    lvl11.colliders,
+    undefined,
+    1.0,
+    principalDef.lines,
+    lvl11.worldBounds,
+  );
+  const bossHuntChase = stepMadukaAi(
+    { ...startBrain, aiState: 'PATROL' },
+    input,
+    'standard',
+    0.05,
+    lvl11.colliders,
+    undefined,
+    1.0,
+    principalDef.lines,
+    lvl11.worldBounds,
+    principalDef.aiOverride,
+    {
+      permanentChase: true,
+      chaseSpeedScale: 1.15,
+      slowFactor: 1.0,
+      telegraphRange: 4.4,
+      chaseLinePool: PRINCIPAL_PHASE_LINES[2],
+    },
+  );
+  const bossSlowed = stepMadukaAi(
+    { ...startBrain, aiState: 'CHASE', stateTimer: 5 },
+    input,
+    'standard',
+    0.05,
+    lvl11.colliders,
+    undefined,
+    1.0,
+    principalDef.lines,
+    lvl11.worldBounds,
+    principalDef.aiOverride,
+    {
+      permanentChase: true,
+      chaseSpeedScale: 1.15,
+      slowFactor: 0.45,
+      telegraphRange: 4.4,
+      chaseLinePool: PRINCIPAL_PHASE_LINES[3],
+    },
+  );
+  assert.equal(bossHuntChase.next.aiState, 'CHASE');
+  assert.equal(bossHuntChase.lungeTelegraph, true);
+  assert.ok(bossHuntChase.next.z > normalChase.next.z);
+  assert.ok(bossSlowed.next.z < bossHuntChase.next.z);
+  assert.ok(PRINCIPAL_PHASE_LINES[3].every((l) => l.length <= 42));
+});
+
+test('Stage 4 L11 Fairness & Dual Endings: Phase checkpoints, Second Chance knockback, ally assists, and GRADUATE vs EXPOSE MERIT', () => {
+  const lvl11 = getLevelDef(11);
+  const s11 = createMissionRuntime(lvl11, 'standard', {
+    l4Ally: 'bako',
+    l5BotReprogrammed: true,
+    l9VictorSpared: true,
+  });
+
+  // Saved allies trigger decoy assists + slow Principal during Phase 1/2
+  const allyTick = stepMissionRuntime(s11, {
+    dt: 9.0,
+    playerX: 0,
+    playerZ: 5,
+    playerSprinting: false,
+    playerHidden: false,
+    grounded: true,
+    surface: 'carpet',
+    alertsTriggered: 0,
+    lockdownTriggered: true,
+    lecturerState: 'PATROL',
+    nearestAllyDistance: 20,
+    level: lvl11,
+    difficulty: 'standard',
+  });
+  assert.ok(allyTick.botDecoyAt);
+  assert.ok(allyTick.toastSpeaker?.includes('ALLY ASSIST'));
+  assert.ok(s11.bossSlowTimer > 0);
+
+  // Restore directly to Phase 3 Checkpoint
+  const cp3 = applyBossCheckpointState(s11, 3, 'standard');
+  assert.equal(s11.bossPhase, 3);
+  assert.equal(s11.masterBreakerThrown, true);
+  assert.equal(s11.phase3SecondsRemaining, 45);
+  assert.equal(cp3.collectedSealIds.length, 3);
+
+  // First catch in Phase 3 knocks player back & grants 2s invulnerability (Second Chance)
+  const sc1 = handleBossSecondChanceCatch(s11, 0, 2.0, 0, 0.5, lvl11.colliders, lvl11.worldBounds);
+  assert.equal(sc1.saved, true);
+  assert.ok(sc1.knockZ > 2.5);
+  assert.equal(s11.bossSecondChanceUsed, true);
+  assert.equal(s11.bossInvulnTimer, 2.0);
+
+  // Second catch in Phase 3 fails normally
+  const sc2 = handleBossSecondChanceCatch(s11, 0, 2.0, 0, 0.5, lvl11.colliders, lvl11.worldBounds);
+  assert.equal(sc2.saved, false);
+
+  // Dual Ending gating: Low Merit + No Allies locks EXPOSE PROJECT MERIT
+  const lowModal = buildL11FinalChoiceModal(40, {});
+  assert.equal(lowModal.options[0].disabled, undefined);
+  assert.equal(lowModal.options[1].disabled, true);
+
+  // High Merit or Saved Allies unlocks EXPOSE PROJECT MERIT
+  const allyEval = evaluateBossFinalEnding(60, { l5BotReprogrammed: true });
+  assert.equal(allyEval.exposeUnlocked, true);
+  assert.equal(allyEval.allyBackingCount, 1);
+
+  const fullModal = buildL11FinalChoiceModal(210, {
+    l4Ally: 'daniel',
+    l5BotReprogrammed: true,
+    l9VictorSpared: true,
+  });
+  assert.equal(fullModal.options[1].disabled, false);
+
+  // Resolving l11_final_choice updates bossEndingChoice & awards expose bonus
+  s11.activeChoiceModal = fullModal;
+  const exposeRes = resolveMissionChoice(s11, 'expose_merit');
+  assert.equal(exposeRes.handled, true);
+  assert.equal(s11.bossEndingChoice, 'expose_merit');
+  assert.equal(exposeRes.meritDelta, 35);
+
+  const s11Quiet = createMissionRuntime(lvl11, 'standard');
+  s11Quiet.activeChoiceModal = buildL11FinalChoiceModal(50, {});
+  const quietRes = resolveMissionChoice(s11Quiet, 'graduate_quiet');
+  assert.equal(quietRes.handled, true);
+  assert.equal(s11Quiet.bossEndingChoice, 'graduate_quiet');
+  assert.equal(quietRes.meritDelta, 0);
+
+  applyBossSlowTool(s11Quiet, 2.5);
+  assert.equal(s11Quiet.bossSlowTimer, 2.5);
+});
+
 
 
 

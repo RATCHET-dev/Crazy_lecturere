@@ -15,7 +15,7 @@ import {
   ProtagonistProfile,
   TrustFlags,
 } from './types';
-import { LecturerDef, getLecturerDef } from './lecturers';
+import { LecturerDef, PRINCIPAL_PHASE_LINES, getLecturerDef } from './lecturers';
 import {
   ITEM_CATALOG,
   WORLD_BOUNDS,
@@ -69,13 +69,19 @@ import {
 } from './tutorial';
 import {
   MissionRuntimeState,
+  activateBossMasterBreaker,
+  applyBossCheckpointState,
+  applyBossSlowTool,
   awardRunMerit,
+  buildL11FinalChoiceModal,
   buildL4AllyChoiceModal,
   computeMissionVictoryMerit,
   createMissionRuntime,
+  evaluateBossFinalEnding,
   getConfessionalForLevel,
   getMissionHudSummary,
   handleBreakerSequenceInteract,
+  handleBossSecondChanceCatch,
   handleMissionInteract,
   isExitAllowedByMission,
   notifyBeamHit,
@@ -84,6 +90,7 @@ import {
   resolveMissionChoice,
   stepMissionRuntime,
   toggleHelperBotPause,
+  triggerBossBatteryDistraction,
 } from './missions';
 
 export interface MobileInputState {
@@ -110,6 +117,8 @@ export interface GameEngineHandle {
   applyMobileLook: (dx: number, dy: number) => void;
   setMobileMove: (mx: number, my: number) => void;
   setMobileSprint: (sprinting: boolean) => void;
+  triggerBossBatteryPulse: () => void;
+  retryBossCheckpoint: (checkpointPhase: 1 | 2 | 3) => void;
 }
 
 interface GameEngineCanvasProps {
@@ -1765,8 +1774,8 @@ export function GameEngineCanvas({
         levelGroup.add(objectionPointLight);
       }
 
-      // Pre-build composite Repair-Bot for L5 Engineering Lab
-      if (lvl.id === 5 && lvl.mission?.botPatrolPath?.length) {
+      // Pre-build composite Repair-Bot for L5 Engineering Lab and L11 Sanctum Security Patrol
+      if (lvl.mission?.botPatrolPath?.length) {
         repairBotVisual = buildRepairBotMesh();
         const bStart = lvl.mission.botPatrolPath[0];
         repairBotVisual.group.position.set(bStart.x, 0, bStart.z);
@@ -1922,27 +1931,32 @@ export function GameEngineCanvas({
                               ? 0xfbbf24
                               : item.itemId?.startsWith('his_doc_')
                                 ? 0xfde047
-                                : 0x34d399;
+                                : item.itemId?.startsWith('merit_seal_')
+                                  ? 0xfde047
+                                  : 0x34d399;
 
           const isSocBook = item.itemId?.startsWith('soc_book_') ?? false;
           const isIngredient = item.itemId?.startsWith('nut_ing_') ?? false;
           const isArchiveDoc = item.itemId?.startsWith('his_doc_') ?? false;
+          const isMeritSeal = item.itemId?.startsWith('merit_seal_') ?? false;
           const mesh = new THREE.Mesh(
             item.itemId === 'rear_exit_key'
               ? new THREE.TorusGeometry(0.14, 0.04, 10, 18)
-              : isIngredient
-                ? new THREE.CylinderGeometry(0.16, 0.14, 0.16, 12)
-                : isSocBook
-                  ? new THREE.BoxGeometry(0.28, 0.12, 0.38)
-                  : isArchiveDoc
-                    ? new THREE.BoxGeometry(0.36, 0.08, 0.44)
-                    : new THREE.BoxGeometry(0.32, 0.1, 0.4),
+              : isMeritSeal
+                ? new THREE.OctahedronGeometry(0.22, 0)
+                : isIngredient
+                  ? new THREE.CylinderGeometry(0.16, 0.14, 0.16, 12)
+                  : isSocBook
+                    ? new THREE.BoxGeometry(0.28, 0.12, 0.38)
+                    : isArchiveDoc
+                      ? new THREE.BoxGeometry(0.36, 0.08, 0.44)
+                      : new THREE.BoxGeometry(0.32, 0.1, 0.4),
             new THREE.MeshStandardMaterial({
               color,
               emissive: color,
-              emissiveIntensity: isArchiveDoc ? 0.85 : 0.65,
-              roughness: 0.35,
-              metalness: 0.4,
+              emissiveIntensity: isArchiveDoc || isMeritSeal ? 0.95 : 0.65,
+              roughness: 0.3,
+              metalness: isMeritSeal ? 0.72 : 0.4,
             }),
           );
           if (isSocBook) {
@@ -1991,6 +2005,9 @@ export function GameEngineCanvas({
           beamMesh.rotation.x = Math.PI / 2;
         }
         beamMesh.position.set(hb.baseX, hb.beamHeight, hb.baseZ);
+        if (hb.id === 'pr_beam_5') {
+          beamMesh.visible = false;
+        }
         levelGroup.add(beamMesh);
         hazardBeamActors.push({
           def: hb,
@@ -2144,6 +2161,11 @@ export function GameEngineCanvas({
       );
     let confessionalTimer = activeConfessional ? 7.0 : 0;
     let solitaryWarningActive = false;
+    let bossCameraShakeTimer = 0;
+    let bossTelegraphCooldown = 0;
+    let bossTelegraphVisualTimer = 0;
+    let bossAlarmPulseTimer = 0;
+    let bossCountdownTickAccum = 0;
 
     // Input Tracking (Edge vs Held)
     const keysHeld = new Set<string>();
@@ -2210,6 +2232,8 @@ export function GameEngineCanvas({
       nearPrompt: string | null,
       nearId: string | null,
       endingKind: GameHudSnapshot['endingKind'] = null,
+      endingTitle?: string,
+      endingSummary?: string,
     ): GameHudSnapshot => {
       const activeLecturer = getLecturerDef(lecturerIdRef.current);
       const tutorialSummary =
@@ -2225,6 +2249,7 @@ export function GameEngineCanvas({
         missionState.paperPlaneHintTimer > 0 && missionState.mission?.paperPlaneIntroHint
           ? missionState.mission.paperPlaneIntroHint
           : null;
+      const isBoss = missionState.mission?.type === 'boss_phases';
       return {
         levelId: activeLevel.id,
         totalLevels: CAMPAIGN_LEVELS.length,
@@ -2293,6 +2318,23 @@ export function GameEngineCanvas({
         grounded: physicsState.grounded,
         surface: currentSurface,
         endingKind,
+        endingTitle,
+        endingSummary,
+        bossPhase: isBoss ? missionState.bossPhase : undefined,
+        bossPhaseBanner: isBoss ? missionState.bossPhaseBanner : null,
+        sealsCollected: isBoss ? missionState.collectedSealIds.length : undefined,
+        sealsTotal: isBoss ? (missionState.mission?.sealItemIds?.length ?? 3) : undefined,
+        bossCheckpointPhase: isBoss ? missionState.bossCheckpointPhase : undefined,
+        bossSecondChanceUsed: isBoss ? missionState.bossSecondChanceUsed : undefined,
+        bossInvulnActive: isBoss ? missionState.bossInvulnTimer > 0 : undefined,
+        bossLockerWarningSeconds:
+          isBoss && missionState.bossPhase >= 2 && hiddenInLockerId
+            ? Math.max(0, Number((3.0 - missionState.bossLockerHideTimer).toFixed(1)))
+            : null,
+        bossSlowedSeconds: isBoss ? Math.ceil(missionState.bossSlowTimer) : undefined,
+        bossTelegraphActive: isBoss ? bossTelegraphVisualTimer > 0 : undefined,
+        bossBatteryShockReady:
+          isBoss && battery >= 20 && missionState.bossBatteryPulseCooldown <= 0,
         tutorial: tutorialSummary
           ? {
               completedCount: tutorialSummary.completedCount,
@@ -2401,6 +2443,11 @@ export function GameEngineCanvas({
       );
       confessionalTimer = activeConfessional ? 7.0 : 0;
       solitaryWarningActive = false;
+      bossCameraShakeTimer = 0;
+      bossTelegraphCooldown = 0;
+      bossTelegraphVisualTimer = 0;
+      bossAlarmPulseTimer = 0;
+      bossCountdownTickAccum = 0;
       keysHeld.clear();
 
       if (repairBotVisual && targetLevel.mission?.botPatrolPath?.length) {
@@ -2464,7 +2511,76 @@ export function GameEngineCanvas({
       if (rearDoorMesh) {
         rearDoorMesh.position.x = 0;
       }
+      for (const hb of hazardBeamActors) {
+        hb.beamMesh.visible = hb.def.id !== 'pr_beam_5';
+        hb.beamMesh.scale.set(1, 1, 1);
+      }
 
+      onHudUpdateRef.current(buildHudSnapshot(null, null));
+    };
+
+    const retryBossCheckpoint = (checkpointPhase: 1 | 2 | 3) => {
+      if (activeLevel.id !== 11 || missionState.mission?.type !== 'boss_phases') {
+        resetRun();
+        return;
+      }
+      const cp = applyBossCheckpointState(missionState, checkpointPhase, difficultyRef.current);
+      hiddenInLockerId = null;
+      crouching = false;
+      stamina = 100;
+      battery = Math.max(battery, 85);
+      sprintExhausted = false;
+      sprintToggled = false;
+      queuedJump = false;
+      queuedRoll = false;
+      beamHitCooldown = 0;
+      bossCameraShakeTimer = 0;
+      bossTelegraphCooldown = 0;
+      bossTelegraphVisualTimer = 0;
+      bossAlarmPulseTimer = 0;
+      bossCountdownTickAccum = 0;
+      playerX = cp.spawnX;
+      playerZ = cp.spawnZ;
+      physicsState = createInitialPhysicsState(cp.spawnX, cp.spawnZ);
+      madukaBrain = createMadukaBrain({
+        x: cp.principalX,
+        z: cp.principalZ,
+        yaw: 0,
+      });
+      if (checkpointPhase >= 2) {
+        madukaBrain.aiState = 'CHASE';
+        madukaBrain.lastKnownPlayerX = cp.spawnX;
+        madukaBrain.lastKnownPlayerZ = cp.spawnZ;
+        madukaBrain.targetX = cp.spawnX;
+        madukaBrain.targetZ = cp.spawnZ;
+      }
+      for (const sealItemId of cp.collectedSealIds) {
+        const sealDef = activeLevel.interactables.find((i) => i.itemId === sealItemId);
+        if (sealDef) {
+          collectedIds.add(sealDef.id);
+          const mesh = pickupMeshes.get(sealDef.id);
+          if (mesh) mesh.visible = false;
+        }
+        if (!getInventoryHas(sealItemId)) {
+          inventory = [...inventory, ITEM_CATALOG[sealItemId]];
+        }
+      }
+      if (checkpointPhase >= 3) {
+        powerRestored = true;
+        exitSignMat.color.setHex(0x22c55e);
+        exitSignMat.emissive.setHex(0x22c55e);
+        exitLight.color.setHex(0x22c55e);
+        breakerLedMat.color.setHex(0x22c55e);
+        breakerLedMat.emissive.setHex(0x22c55e);
+        for (const [, bLedMat] of breakerLedMats) {
+          bLedMat.color.setHex(0x22c55e);
+          bLedMat.emissive.setHex(0x22c55e);
+        }
+      }
+      for (const hb of hazardBeamActors) {
+        hb.beamMesh.visible = hb.def.id !== 'pr_beam_5' || checkpointPhase === 3;
+      }
+      keysHeld.clear();
       onHudUpdateRef.current(buildHudSnapshot(null, null));
     };
 
@@ -2555,6 +2671,16 @@ export function GameEngineCanvas({
                   expectedId === item.id
                     ? `[E] ${item.label}`
                     : `Locked — Restore Breaker #${missionState.restoredBreakerIds.length + 1} First`,
+              };
+            } else if (missionState.mission?.type === 'boss_phases') {
+              if (missionState.masterBreakerThrown) continue;
+              bestDist = d;
+              best = {
+                id: item.id,
+                prompt:
+                  missionState.bossPhase === 1
+                    ? `Locked — Claim Merit Seals (${missionState.collectedSealIds.length}/3) First`
+                    : '[E] Flip Sanctum Master Breaker (Start Phase 3!)',
               };
             } else {
               if (powerRestored) continue;
@@ -2842,6 +2968,49 @@ export function GameEngineCanvas({
           }
         }
 
+        if (missionState.mission?.type === 'boss_phases') {
+          const bossBrk = activateBossMasterBreaker(missionState, difficultyRef.current);
+          if (bossBrk.handled) {
+            if (bossBrk.meritDelta > 0) {
+              powerRestored = true;
+              breakerLedMat.color.setHex(0x22c55e);
+              breakerLedMat.emissive.setHex(0x22c55e);
+              const bLedMat = breakerLedMats.get(def.id);
+              if (bLedMat) {
+                bLedMat.color.setHex(0x22c55e);
+                bLedMat.emissive.setHex(0x22c55e);
+              }
+              exitSignMat.color.setHex(0x22c55e);
+              exitSignMat.emissive.setHex(0x22c55e);
+              exitLight.color.setHex(0x22c55e);
+              for (const hb of hazardBeamActors) {
+                if (hb.def.id === 'pr_beam_5') hb.beamMesh.visible = true;
+              }
+              audio.playLockdownBell();
+              audio.playBossLungeSting();
+              madukaBrain = {
+                ...madukaBrain,
+                aiState: 'CHASE',
+                targetX: playerX,
+                targetZ: playerZ,
+                lastKnownPlayerX: playerX,
+                lastKnownPlayerZ: playerZ,
+                suspicion: 100,
+                stateTimer: 9.0,
+                activeLine: bossBrk.lecturerLine,
+                lineTimer: 4.0,
+              };
+            } else {
+              audio.playClick();
+            }
+            npcLineSpeaker = bossBrk.toastSpeaker;
+            npcLineText = bossBrk.toastText;
+            npcLineTimer = 5.4;
+            onHudUpdateRef.current(buildHudSnapshot(null, null));
+            return;
+          }
+        }
+
         if (!getInventoryHas('breaker_fuse') || powerRestored) {
           audio.playClick();
           return;
@@ -2900,6 +3069,15 @@ export function GameEngineCanvas({
           getInventoryHas('rear_exit_key'),
         );
         if (exitGate.allowed) {
+          if (missionState.mission?.type === 'boss_phases' && !missionState.bossEndingChoice) {
+            const totalMerit = baseMeritPointsRef.current + missionState.meritEarnedThisRun;
+            const mergedTrust = { ...trustFlagsRef.current, ...missionState.pendingTrustFlags };
+            missionState.activeChoiceModal = buildL11FinalChoiceModal(totalMerit, mergedTrust);
+            document.exitPointerLock?.();
+            audio.playVictoryChime();
+            onHudUpdateRef.current(buildHudSnapshot(null, null));
+            return;
+          }
           if (rearDoorMesh) rearDoorMesh.position.x = 2.1;
           const victoryMerit = computeMissionVictoryMerit(
             missionState,
@@ -2979,6 +3157,35 @@ export function GameEngineCanvas({
                 missionInteract.lecturerAlertLine ??
                 'OUT OF ORDER?! Disrupting the syllabus order triggers immediate scrutiny!',
               lineTimer: 4.0,
+            };
+          }
+        } else if (def.itemId?.startsWith('merit_seal_')) {
+          audio.playLockdownBell();
+          alertsTriggered += 1;
+          if (missionState.bossPhase >= 2) {
+            audio.playBossLungeSting();
+            madukaBrain = {
+              ...madukaBrain,
+              aiState: 'CHASE',
+              targetX: playerX,
+              targetZ: playerZ,
+              lastKnownPlayerX: playerX,
+              lastKnownPlayerZ: playerZ,
+              suspicion: 100,
+              stateTimer: 9.0,
+              activeLine: missionInteract.lecturerAlertLine ?? 'LOCKDOWN! RUN ALL YOU WANT!',
+              lineTimer: 3.8,
+            };
+          } else {
+            madukaBrain = {
+              ...madukaBrain,
+              aiState: 'INVESTIGATE',
+              targetX: def.x,
+              targetZ: def.z,
+              suspicion: Math.max(madukaBrain.suspicion, 72),
+              stateTimer: 6.0,
+              activeLine: missionInteract.lecturerAlertLine ?? 'WHO TOUCHED MY MERIT SEAL?!',
+              lineTimer: 3.6,
             };
           }
         } else {
@@ -3205,8 +3412,43 @@ export function GameEngineCanvas({
         onHudUpdateRef.current(buildHudSnapshot(near?.prompt ?? null, near?.id ?? null));
       },
       resolveMissionChoice: (optionId: string) => {
+        const prevModalKind = missionState.activeChoiceModal?.kind;
         const res = resolveMissionChoice(missionState, optionId);
         if (!res.handled) return;
+        if (prevModalKind === 'l11_final_choice' && missionState.bossEndingChoice) {
+          if (rearDoorMesh) rearDoorMesh.position.x = 2.1;
+          const victoryMerit = computeMissionVictoryMerit(
+            missionState,
+            alertsTriggered,
+            npcTalkedIds.size,
+          );
+          const totalMerit = baseMeritPointsRef.current + victoryMerit.totalRunMerit;
+          const mergedTrust = { ...trustFlagsRef.current, ...missionState.pendingTrustFlags };
+          const evalEnding = evaluateBossFinalEnding(totalMerit, mergedTrust);
+          activeConfessional = getConfessionalForLevel(
+            activeLevel,
+            'end',
+            profileRef.current.name,
+            totalMerit,
+            victoryMerit.victorEliminated,
+            mergedTrust,
+          );
+          confessionalTimer = 0;
+          audio.playVictoryChime();
+          document.exitPointerLock?.();
+          const isExpose = missionState.bossEndingChoice === 'expose_merit';
+          onPhaseChangeRef.current(
+            'victory',
+            buildHudSnapshot(
+              null,
+              null,
+              isExpose ? 'expose_merit' : 'graduate_quiet',
+              isExpose ? evalEnding.exposeTitle : evalEnding.graduateTitle,
+              isExpose ? evalEnding.exposeSummary : evalEnding.graduateSummary,
+            ),
+          );
+          return;
+        }
         if (res.grantItems) {
           for (const itemId of res.grantItems) {
             if (!getInventoryHas(itemId)) {
@@ -3282,6 +3524,40 @@ export function GameEngineCanvas({
         mobileAutoSprint = sprinting;
         if (sprinting && crouching) crouching = false;
       },
+      triggerBossBatteryPulse: () => {
+        if (phaseRef.current !== 'playing' || hiddenInLockerId) return;
+        const pulse = triggerBossBatteryDistraction(missionState, battery, playerX, playerZ);
+        if (!pulse.triggered) {
+          if (pulse.toastText) {
+            npcLineSpeaker = pulse.toastSpeaker;
+            npcLineText = pulse.toastText;
+            npcLineTimer = 3.2;
+            audio.playClick();
+            const near = findNearestInteractable();
+            onHudUpdateRef.current(buildHudSnapshot(near?.prompt ?? null, near?.id ?? null));
+          }
+          return;
+        }
+        battery = Math.max(0, battery - pulse.batteryCost);
+        if (battery === 0) flashlightOn = false;
+        audio.playTelegraphCue();
+        bossTelegraphVisualTimer = 0.45;
+        madukaBrain = {
+          ...madukaBrain,
+          lastKnownPlayerX: pulse.decoyTarget?.x ?? madukaBrain.lastKnownPlayerX,
+          lastKnownPlayerZ: pulse.decoyTarget?.z ?? madukaBrain.lastKnownPlayerZ,
+          targetX: pulse.decoyTarget?.x ?? madukaBrain.targetX,
+          targetZ: pulse.decoyTarget?.z ?? madukaBrain.targetZ,
+          activeLine: 'AAGH! MY EYES—TURN OFF THAT ARC!',
+          lineTimer: 3.0,
+        };
+        npcLineSpeaker = pulse.toastSpeaker;
+        npcLineText = pulse.toastText;
+        npcLineTimer = 4.2;
+        const near = findNearestInteractable();
+        onHudUpdateRef.current(buildHudSnapshot(near?.prompt ?? null, near?.id ?? null));
+      },
+      retryBossCheckpoint,
     };
 
     // Window & Canvas Input Listeners
@@ -3317,6 +3593,11 @@ export function GameEngineCanvas({
       }
       if (e.code === 'KeyG' && !e.repeat) {
         triggerEmote('taunt');
+        return;
+      }
+      if (e.code === 'KeyB' && !e.repeat && missionState.mission?.type === 'boss_phases') {
+        e.preventDefault();
+        engineHandleRef.current?.triggerBossBatteryPulse();
         return;
       }
       if (e.code === 'KeyV' && !e.repeat) {
@@ -3642,14 +3923,20 @@ export function GameEngineCanvas({
             if (dLec <= 14.5) {
               distractedTarget = true;
             }
+            if (missionState.mission?.type === 'boss_phases' && dLec <= 15.5) {
+              applyBossSlowTool(missionState, 4.5);
+            }
             madukaBrain = {
               ...madukaBrain,
-              aiState: 'INVESTIGATE',
+              aiState: missionState.bossPhase >= 2 ? 'CHASE' : 'INVESTIGATE',
               targetX: paperPlaneState.x,
               targetZ: paperPlaneState.z,
               suspicion: Math.max(madukaBrain.suspicion, 70),
               stateTimer: 5.5,
-              activeLine: PLAYFUL_MADUKA_LINES.throw_plane[0],
+              activeLine:
+                missionState.mission?.type === 'boss_phases'
+                  ? 'THROWING PAPER PLANES IN THE FINAL EXAM?!'
+                  : PLAYFUL_MADUKA_LINES.throw_plane[0],
               lineTimer: 3.8,
             };
           }
@@ -4016,7 +4303,15 @@ export function GameEngineCanvas({
         camSmoothY = THREE.MathUtils.damp(camSmoothY, desiredY, 22, dt);
         camSmoothZ = THREE.MathUtils.damp(camSmoothZ, camResolved.z, camLambda, dt);
 
-        camera.position.set(camSmoothX, camSmoothY, camSmoothZ);
+        if (bossCameraShakeTimer > 0) bossCameraShakeTimer = Math.max(0, bossCameraShakeTimer - dt);
+        if (bossTelegraphCooldown > 0) bossTelegraphCooldown = Math.max(0, bossTelegraphCooldown - dt);
+        if (bossTelegraphVisualTimer > 0) bossTelegraphVisualTimer = Math.max(0, bossTelegraphVisualTimer - dt);
+        const allowShake = !cfg.reduceScreenShake && bossCameraShakeTimer > 0;
+        const shakeAmt = allowShake ? (bossCameraShakeTimer / 0.35) * 0.055 : 0;
+        const shakeX = allowShake ? Math.sin(nowMs * 0.09) * shakeAmt : 0;
+        const shakeY = allowShake ? Math.cos(nowMs * 0.11) * shakeAmt * 0.7 : 0;
+
+        camera.position.set(camSmoothX + shakeX, camSmoothY + shakeY, camSmoothZ);
         camera.rotation.order = 'YXZ';
         camera.rotation.y = playerYaw;
         camera.rotation.x = playerPitch;
@@ -4142,9 +4437,30 @@ export function GameEngineCanvas({
           npcActor.visual.group.rotation.y = npcActor.yaw;
         }
 
-        // Step Sweeping Security / Clocktower Hazard Beams
+        // Step Sweeping Security / Clocktower Hazard Beams + L11 Boss Phase Escalation & 0.5s Telegraphs
+        const isBossMode = missionState.mission?.type === 'boss_phases';
+        const diffBeamScale =
+          difficultyRef.current === 'relaxed'
+            ? 0.84
+            : difficultyRef.current === 'honors'
+              ? 1.18
+              : 1.0;
+        const phaseBeamScale = isBossMode
+          ? missionState.bossPhase === 3
+            ? 1.48 * diffBeamScale
+            : missionState.bossPhase === 2
+              ? 1.28 * diffBeamScale
+              : diffBeamScale
+          : 1.0;
+
         for (const hb of hazardBeamActors) {
-          const sweep = Math.sin(elapsedSeconds * hb.def.sweepSpeed) * hb.def.sweepAmplitude;
+          if (hb.def.id === 'pr_beam_5') {
+            hb.beamMesh.visible = isBossMode && missionState.bossPhase === 3;
+            if (!hb.beamMesh.visible) continue;
+          }
+          const sweep =
+            Math.sin(elapsedSeconds * hb.def.sweepSpeed * phaseBeamScale) *
+            hb.def.sweepAmplitude;
           if (hb.def.orientation === 'x') {
             hb.currentX = hb.def.baseX;
             hb.currentZ = hb.def.baseZ + sweep;
@@ -4153,6 +4469,20 @@ export function GameEngineCanvas({
             hb.currentZ = hb.def.baseZ;
           }
           hb.beamMesh.position.set(hb.currentX, hb.def.beamHeight, hb.currentZ);
+
+          if (isBossMode && !hiddenInLockerId) {
+            const distBeamAxis =
+              hb.def.orientation === 'x'
+                ? Math.abs(playerZ - hb.currentZ)
+                : Math.abs(playerX - hb.currentX);
+            const approachingBeam = distBeamAxis <= 1.1 && distBeamAxis > 0.34;
+            hb.beamMesh.scale.setScalar(approachingBeam ? 1.38 : 1.0);
+            if (approachingBeam && bossTelegraphCooldown <= 0) {
+              bossTelegraphCooldown = 1.35;
+              bossTelegraphVisualTimer = 0.5;
+              audio.playTelegraphCue();
+            }
+          }
 
           if (!hiddenInLockerId && beamHitCooldown <= 0) {
             const halfLen = hb.def.length / 2;
@@ -4174,7 +4504,7 @@ export function GameEngineCanvas({
                   const activeLecturer = getLecturerDef(lecturerIdRef.current);
                   madukaBrain = {
                     ...madukaBrain,
-                    aiState: 'INVESTIGATE',
+                    aiState: isBossMode && missionState.bossPhase >= 2 ? 'CHASE' : 'INVESTIGATE',
                     targetX: playerX,
                     targetZ: playerZ,
                     suspicion: Math.max(madukaBrain.suspicion, 72),
@@ -4241,16 +4571,45 @@ export function GameEngineCanvas({
           }
 
           if (mStep.botDecoyAt) {
+            if (isBossMode) {
+              applyBossSlowTool(missionState, 3.0);
+            }
             madukaBrain = {
               ...madukaBrain,
-              aiState: 'INVESTIGATE',
+              aiState: isBossMode && missionState.bossPhase >= 2 ? 'CHASE' : 'INVESTIGATE',
               targetX: mStep.botDecoyAt.x,
               targetZ: mStep.botDecoyAt.z,
+              lastKnownPlayerX: mStep.botDecoyAt.x,
+              lastKnownPlayerZ: mStep.botDecoyAt.z,
               suspicion: Math.max(madukaBrain.suspicion, 52),
               stateTimer: 5.0,
-              activeLine: 'WHO REPROGRAMMED MY REPAIR-BOT?!',
+              activeLine: isBossMode
+                ? 'WHO TAMPERED WITH MY SANCTUM COMMS?!'
+                : 'WHO REPROGRAMMED MY REPAIR-BOT?!',
               lineTimer: 3.4,
             };
+          }
+
+          if (mStep.bossBatteryDelta) {
+            battery = Math.min(100, battery + mStep.bossBatteryDelta);
+          }
+
+          if (mStep.triggerBossTelegraph && bossTelegraphCooldown <= 0) {
+            bossTelegraphCooldown = 1.1;
+            bossTelegraphVisualTimer = 0.5;
+            audio.playTelegraphCue();
+          }
+
+          if (mStep.forceLockerEject && hiddenInLockerId) {
+            hiddenInLockerId = null;
+            playerX = preHideX;
+            playerZ = preHideZ;
+            physicsState = createInitialPhysicsState(preHideX, preHideZ);
+            bossCameraShakeTimer = 0.35;
+            audio.playBossLungeSting();
+            npcLineSpeaker = 'LOCKER RIPPED OPEN!';
+            npcLineText = 'Principal Blackwood dragged the locker door open—RUN!';
+            npcLineTimer = 4.2;
           }
 
           if (mStep.toastText) {
@@ -4266,7 +4625,7 @@ export function GameEngineCanvas({
             audio.playAlertStinger();
             madukaBrain = {
               ...madukaBrain,
-              aiState: 'INVESTIGATE',
+              aiState: isBossMode && missionState.bossPhase >= 2 ? 'CHASE' : 'INVESTIGATE',
               targetX: playerX,
               targetZ: playerZ,
               suspicion: Math.min(100, madukaBrain.suspicion + mStep.forceAlertSpike),
@@ -4284,6 +4643,37 @@ export function GameEngineCanvas({
             missionRaceTimedOut = true;
             document.exitPointerLock?.();
             onPhaseChangeRef.current('gameover', buildHudSnapshot(null, null, 'race_timeout'));
+          }
+        }
+
+        // L11 Boss Emergency Lighting, Phase 2 Alarm Pulse & Phase 3 Countdown Audio
+        if (isBossMode && !missionRaceTimedOut) {
+          if (missionState.bossPhase >= 2) {
+            const flicker = cfg.reduceFlashing
+              ? 0.35
+              : 0.5 + 0.5 * Math.sin(elapsedSeconds * (missionState.bossPhase === 3 ? 11.5 : 6.2));
+            hallLampA.color.setHex(0xef4444);
+            hallLampB.color.setHex(0xef4444);
+            hallLampA.intensity = 2.0 + flicker * 2.8;
+            hallLampB.intensity = 1.8 + (1 - flicker) * 2.6;
+            hemiLight.intensity = 0.7 + flicker * 0.25;
+            if (missionState.bossPhase === 2) {
+              bossAlarmPulseTimer -= dt;
+              if (bossAlarmPulseTimer <= 0) {
+                bossAlarmPulseTimer = 2.6;
+                audio.playBossAlarmPulse();
+              }
+            } else if (missionState.bossPhase === 3 && missionState.phase3SecondsRemaining !== null) {
+              const urgent = missionState.phase3SecondsRemaining <= 12;
+              bossCountdownTickAccum -= dt;
+              if (bossCountdownTickAccum <= 0) {
+                bossCountdownTickAccum = urgent ? 0.5 : 1.0;
+                audio.playCountdownTick(urgent);
+              }
+            }
+          } else {
+            hallLampA.color.setHex(activeLevel.theme.lampColor);
+            hallLampB.color.setHex(activeLevel.theme.lampColor);
           }
         }
 
@@ -4347,12 +4737,28 @@ export function GameEngineCanvas({
             activeLecturer.lines,
             activeLevel.worldBounds ?? WORLD_BOUNDS,
             activeLecturer.aiOverride,
+            isBossMode
+              ? {
+                  permanentChase: missionState.bossPhase >= 2,
+                  chaseSpeedScale: missionState.bossPhase >= 2 ? 1.15 : 1.0,
+                  slowFactor: missionState.bossSlowTimer > 0 ? 0.54 : 1.0,
+                  telegraphRange: 3.6,
+                  chaseLinePool: PRINCIPAL_PHASE_LINES[missionState.bossPhase],
+                }
+              : undefined,
           );
           madukaBrain = aiRes.next;
 
           if (aiRes.stateChanged && madukaBrain.aiState === 'CHASE') {
             alertsTriggered += 1;
             audio.playAlertStinger();
+          }
+
+          if (isBossMode && aiRes.lungeTelegraph && bossTelegraphCooldown <= 0) {
+            bossTelegraphCooldown = 1.25;
+            bossTelegraphVisualTimer = 0.5;
+            bossCameraShakeTimer = 0.35;
+            audio.playTelegraphCue();
           }
 
           // Proximity warning stealth-horror heartbeat & tension cue (louder & faster as lecturer closes in)
@@ -4386,14 +4792,45 @@ export function GameEngineCanvas({
           }
 
           if (aiRes.caughtPlayer) {
-            madukaBrain = {
-              ...madukaBrain,
-              activeLine: activeLecturer.lines.caught,
-              lineTimer: 6.0,
-            };
-            audio.playLockdownBell();
-            document.exitPointerLock?.();
-            onPhaseChangeRef.current('gameover', buildHudSnapshot(null, null, 'caught'));
+            if (isBossMode && missionState.bossInvulnTimer > 0) {
+              madukaBrain.catchCooldown = 0.8;
+            } else {
+              const secondChance = handleBossSecondChanceCatch(
+                missionState,
+                playerX,
+                playerZ,
+                madukaBrain.x,
+                madukaBrain.z,
+                activeLevel.colliders,
+                activeLevel.worldBounds ?? WORLD_BOUNDS,
+              );
+              if (secondChance.saved) {
+                playerX = secondChance.knockX;
+                playerZ = secondChance.knockZ;
+                physicsState = createInitialPhysicsState(playerX, playerZ);
+                madukaBrain = {
+                  ...madukaBrain,
+                  catchCooldown: 2.0,
+                  activeLine: 'THAT KNOCKBACK WILL NOT SAVE YOU FOR LONG!',
+                  lineTimer: 3.2,
+                };
+                bossCameraShakeTimer = 0.45;
+                bossTelegraphVisualTimer = 0.7;
+                audio.playBossLungeSting();
+                npcLineSpeaker = 'SECOND CHANCE! (2s SHIELD)';
+                npcLineText = 'You survived Blackwood’s lunge—sprint for the South Gate NOW!';
+                npcLineTimer = 4.0;
+              } else {
+                madukaBrain = {
+                  ...madukaBrain,
+                  activeLine: activeLecturer.lines.caught,
+                  lineTimer: 6.0,
+                };
+                audio.playLockdownBell();
+                document.exitPointerLock?.();
+                onPhaseChangeRef.current('gameover', buildHudSnapshot(null, null, 'caught'));
+              }
+            }
           }
         }
 

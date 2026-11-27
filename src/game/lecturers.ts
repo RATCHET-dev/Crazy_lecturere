@@ -842,6 +842,24 @@ export const LECTURERS: LecturerDef[] = [
   },
 ];
 
+export const PRINCIPAL_PHASE_LINES: Record<1 | 2 | 3, string[]> = {
+  1: [
+    'Three Merit Seals lock this Sanctum. Touch one and the security net closes!',
+    'My security bots and laser sweepers monitor every step you take.',
+    'Respect the Principal’s Sanctum—stay back from my Merit Seals!',
+  ],
+  2: [
+    'FULL LOCKDOWN! RUN ALL YOU WANT!',
+    'NO LOCKER HIDES YOU NOW!',
+    'MY SANCTUM BREAKERS STAY DEAD!',
+  ],
+  3: [
+    '45 SECONDS! ZERO MERCY!',
+    'STOP RUNNING!',
+    'EXPELLED AT THE GATE!',
+  ],
+};
+
 export function getLecturerDef(lecturerId: LecturerId): LecturerDef {
   return LECTURERS.find((l) => l.id === lecturerId) ?? LECTURERS[0];
 }

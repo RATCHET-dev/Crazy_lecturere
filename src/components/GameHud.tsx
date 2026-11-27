@@ -27,6 +27,7 @@ interface GameHudProps {
   onMobileSprint: (sprinting: boolean) => void;
   onJump: () => void;
   onRoll: () => void;
+  onTriggerBossBatteryPulse?: () => void;
 }
 
 export function GameHud({
@@ -50,6 +51,7 @@ export function GameHud({
   onMobileSprint,
   onJump,
   onRoll,
+  onTriggerBossBatteryPulse,
 }: GameHudProps) {
   const avatarDef = getAvatarDef(profile.avatarId);
   const [showSettings, setShowSettings] = useState(false);
@@ -106,11 +108,16 @@ export function GameHud({
   };
 
   const inDanger = hud.madukaState === 'CHASE';
-  const alertBorderOpacity = inDanger
-    ? 0.45
+  const rawDangerOpacity = inDanger
+    ? hud.bossPhase !== undefined
+      ? Math.min(0.72, 0.36 + Math.max(0, 14 - hud.madukaDistance) * 0.03)
+      : 0.45
     : hud.madukaState === 'SUSPICIOUS' || hud.madukaState === 'INVESTIGATE'
       ? 0.2
       : 0;
+  const alertBorderOpacity = controlSettings.reduceFlashing
+    ? Math.min(0.28, rawDangerOpacity)
+    : rawDangerOpacity;
 
   const touchDockVisibilityClass =
     forceTouchHud || isCoarseTouchDevice ? 'flex' : 'flex md:hidden';
@@ -122,9 +129,53 @@ export function GameHud({
         <div
           className="fixed inset-0 pointer-events-none transition-opacity duration-200"
           style={{
-            boxShadow: `inset 0 0 90px rgba(200, 55, 55, ${alertBorderOpacity})`,
+            boxShadow: `inset 0 0 ${
+              hud.bossPhase !== undefined && inDanger ? 120 : 90
+            }px rgba(200, 45, 45, ${alertBorderOpacity})`,
           }}
         />
+      )}
+
+      {/* Boss Lunge / Laser Telegraph Peripheral Cue */}
+      {hud.bossTelegraphActive && !controlSettings.reduceFlashing && (
+        <div
+          data-testid="hud-boss-telegraph"
+          className="fixed inset-0 pointer-events-none"
+          style={{
+            boxShadow: 'inset 0 0 85px rgba(245, 158, 11, 0.42)',
+          }}
+        />
+      )}
+
+      {/* L11 Boss Phase Transition Banner */}
+      {hud.bossPhaseBanner && (
+        <div
+          data-testid="hud-boss-phase-banner"
+          className="fixed top-20 sm:top-24 left-1/2 -translate-x-1/2 z-20 pointer-events-none px-4"
+        >
+          <div className="bg-[#180c0d]/95 border border-[#ef4444]/65 rounded-lg px-5 py-2.5 text-center shadow-2xl">
+            <div className="text-[10px] font-mono tracking-widest text-[#fca5a5] uppercase">
+              GRAD-500 · SANCTUM OVERRIDE
+            </div>
+            <div className="font-serif text-lg sm:text-2xl font-semibold text-[#efece6] tracking-wide">
+              {hud.bossPhaseBanner}
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* L11 Phase 2+ 3s Locker Rip-Open Warning */}
+      {hud.bossLockerWarningSeconds !== null && hud.bossLockerWarningSeconds !== undefined && (
+        <div
+          data-testid="hud-boss-locker-warning"
+          className="fixed top-36 sm:top-40 left-1/2 -translate-x-1/2 z-20 pointer-events-none px-3"
+        >
+          <div className="bg-[#2a0f12]/95 border border-[#ef4444] rounded-md px-3.5 py-1.5 text-center shadow-xl">
+            <div className="text-xs font-mono font-bold text-[#fca5a5] tabular-nums">
+              LOCKER COMPROMISED · {hud.bossLockerWarningSeconds.toFixed(1)}s — EXIT NOW!
+            </div>
+          </div>
+        </div>
       )}
 
       {/* L4 Courtroom Tribunal Spotlight Objection Banner */}
@@ -478,6 +529,38 @@ export function GameHud({
                 />
               </label>
 
+              <label className="flex items-center justify-between gap-2 text-[11px] text-[#cfd4da] cursor-pointer">
+                <span>Reduce Screen Shake</span>
+                <input
+                  type="checkbox"
+                  data-testid="toggle-reduce-shake"
+                  checked={controlSettings.reduceScreenShake}
+                  onChange={(e) =>
+                    onControlSettingsChange({
+                      ...controlSettings,
+                      reduceScreenShake: e.target.checked,
+                    })
+                  }
+                  className="accent-[#d99b43]"
+                />
+              </label>
+
+              <label className="flex items-center justify-between gap-2 text-[11px] text-[#cfd4da] cursor-pointer">
+                <span>Reduce Flashing</span>
+                <input
+                  type="checkbox"
+                  data-testid="toggle-reduce-flashing"
+                  checked={controlSettings.reduceFlashing}
+                  onChange={(e) =>
+                    onControlSettingsChange({
+                      ...controlSettings,
+                      reduceFlashing: e.target.checked,
+                    })
+                  }
+                  className="accent-[#d99b43]"
+                />
+              </label>
+
               <label className="hidden md:flex items-center justify-between gap-2 text-[11px] text-[#cfd4da] cursor-pointer">
                 <span>Show Touch Controls Overlay</span>
                 <input
@@ -532,9 +615,18 @@ export function GameHud({
                 <button
                   key={opt.id}
                   type="button"
+                  disabled={Boolean(opt.disabled)}
                   data-testid={`mission-choice-${opt.id}`}
-                  onClick={() => onResolveMissionChoice(opt.id)}
-                  className="w-full min-h-[52px] text-left px-3.5 py-2.5 rounded-lg bg-[#151b24] hover:bg-[#1d2531] active:scale-[0.99] border border-white/15 hover:border-[#d99b43] transition-colors cursor-pointer"
+                  onClick={() => {
+                    if (!opt.disabled) {
+                      onResolveMissionChoice(opt.id);
+                    }
+                  }}
+                  className={`w-full min-h-[52px] text-left px-3.5 py-2.5 rounded-lg border transition-colors ${
+                    opt.disabled
+                      ? 'bg-[#0e1218] border-white/10 opacity-55 cursor-not-allowed'
+                      : 'bg-[#151b24] hover:bg-[#1d2531] active:scale-[0.99] border-white/15 hover:border-[#d99b43] cursor-pointer'
+                  }`}
                 >
                   <div className="text-xs sm:text-sm font-semibold text-[#efece6]">
                     {opt.label}
@@ -675,11 +767,15 @@ export function GameHud({
                   : 'text-[#9aa3ad]'
             }
           >
-            {hud.lockdownTriggered
-              ? hud.madukaState
-              : hud.breakSecondsRemaining !== null && hud.breakSecondsRemaining > 0
-                ? 'ON BREAK'
-                : 'LECTURING'}
+            {hud.bossInvulnActive
+              ? '2s SHIELD'
+              : (hud.bossSlowedSeconds ?? 0) > 0
+                ? 'BOSS SLOWED'
+                : hud.lockdownTriggered
+                  ? hud.madukaState
+                  : hud.breakSecondsRemaining !== null && hud.breakSecondsRemaining > 0
+                    ? 'ON BREAK'
+                    : 'LECTURING'}
           </span>
         </div>
       </div>
@@ -753,6 +849,25 @@ export function GameHud({
               [{act.keyLabel}] {act.label}
             </button>
           ))}
+          {hud.bossPhase !== undefined && onTriggerBossBatteryPulse && (
+            <button
+              type="button"
+              tabIndex={-1}
+              data-testid="hud-boss-pulse-desktop"
+              disabled={!hud.bossBatteryShockReady}
+              onClick={(e) => {
+                e.currentTarget.blur();
+                onTriggerBossBatteryPulse();
+              }}
+              className={`px-2.5 py-1.5 text-xs font-mono rounded transition-colors cursor-pointer whitespace-nowrap border ${
+                hud.bossBatteryShockReady
+                  ? 'bg-[#1c1a10] text-[#fbbf24] border-[#fbbf24]/50 hover:border-[#fbbf24]'
+                  : 'bg-[#0e1116] text-[#5c6570] border-white/5 cursor-not-allowed'
+              }`}
+            >
+              [B] Pulse
+            </button>
+          )}
         </div>
       )}
 
@@ -845,6 +960,26 @@ export function GameHud({
         {/* Right: Ergonomic Instant-Response Thumb Action Cluster (onPointerDown for 0ms latency) */}
         <div className="flex flex-col items-end gap-1.5 pointer-events-auto touch-none">
           <div className="flex items-center gap-1.5">
+            {hud.bossPhase !== undefined && onTriggerBossBatteryPulse && (
+              <button
+                type="button"
+                data-testid="hud-boss-pulse-mobile"
+                disabled={!hud.bossBatteryShockReady}
+                onPointerDown={(e) => {
+                  e.preventDefault();
+                  if (hud.bossBatteryShockReady) {
+                    onTriggerBossBatteryPulse();
+                  }
+                }}
+                className={`h-9 px-2.5 text-[11px] font-medium rounded-md border active:scale-95 touch-none ${
+                  hud.bossBatteryShockReady
+                    ? 'bg-[#1c1a10]/95 border-[#fbbf24]/60 text-[#fbbf24]'
+                    : 'bg-[#0c0f14]/80 border-white/10 text-[#5c6570]'
+                }`}
+              >
+                Pulse
+              </button>
+            )}
             <button
               type="button"
               onPointerDown={(e) => {

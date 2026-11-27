@@ -96,6 +96,21 @@ export const ITEM_CATALOG: Record<ItemId, InventoryItem> = {
     name: 'Principal Merit Decree (3/3)',
     description: 'Classified mandate proving the Principal created Project Merit to control graduates.',
   },
+  merit_seal_1: {
+    id: 'merit_seal_1',
+    name: 'Merit Seal I (West)',
+    description: 'Sanctum Wax Seal recovered from the West Honor Pedestal.',
+  },
+  merit_seal_2: {
+    id: 'merit_seal_2',
+    name: 'Merit Seal II (East)',
+    description: 'Sanctum Wax Seal recovered from the East Vault Alcove.',
+  },
+  merit_seal_3: {
+    id: 'merit_seal_3',
+    name: 'Merit Seal III (Throne)',
+    description: 'Grand Sanctum Seal recovered straight from Principal Blackwood’s lectern.',
+  },
 };
 
 export const WORLD_BOUNDS = {

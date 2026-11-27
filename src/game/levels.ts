@@ -1807,19 +1807,47 @@ export const CAMPAIGN_LEVELS: LevelDef[] = [
   },
 
   // =========================================================================
-  // LEVEL 11 (FINAL BOSS): The Principal's Sanctum (Graduation Trial!)
+  // LEVEL 11 (FINAL BOSS): The Principal's Sanctum (3-Phase Boss Finale)
   // =========================================================================
   {
     id: 11,
     shortCode: 'BOSS 11',
     title: 'The Principal’s Sanctum',
     subtitle: 'GRAD-500 · Principal Chief O. Blackwood',
-    crazyTwist: 'Outrun the Principal across 4 sanctum laser beams & rally all allies to graduate from Blackwood!',
-    gimmickTag: 'PRINCIPAL FINALE',
+    crazyTwist:
+      'Collect 3 Merit Seals, survive The Hunt to trip the Master Breaker, then beat the 45s countdown & choose Blackwood’s fate!',
+    gimmickTag: 'THREE-PHASE FINALE',
     lecturerId: 'principal',
     startsInLockdown: true,
-    requiresPowerRestore: true,
-    madukaSpeedMultiplier: 1.36,
+    requiresPowerRestore: false,
+    madukaSpeedMultiplier: 1.32,
+    mission: {
+      id: 'l11_final_exam',
+      type: 'boss_phases',
+      title: 'THE FINAL EXAM',
+      hudTitle: 'Collect 3 Merit Seals unseen',
+      bonusTitle: 'Escape Phase 3 without losing Second Chance',
+      replacesPowerRestore: true,
+      sealItemIds: ['merit_seal_1', 'merit_seal_2', 'merit_seal_3'],
+      masterBreakerId: 'breaker_panel',
+      phase3Seconds: { relaxed: 55, standard: 45, honors: 36 },
+      botPatrolPath: [
+        { x: -8.6, z: 3.4 },
+        { x: -8.6, z: -5.4 },
+        { x: 8.6, z: -5.4 },
+        { x: 8.6, z: 3.4 },
+      ],
+      meritReward: 100,
+      bonusMeritReward: 50,
+    },
+    confessionals: {
+      start:
+        'Final stage. Camera’s rolling in Principal Blackwood’s own Sanctum—three Merit Seals, security bots, lasers, and zero chill. Let’s finish this!',
+      end:
+        'I walked out of Blackwood’s Sanctum alive! Every impossible exam, every crazy lecturer—done. Graduation is finally real.',
+      highMeritEnd:
+        'Top Merit, loyal classmates, reprogrammed bots, and Blackwood’s entire scheme exposed live. Valedictorian energy—roll the credits!',
+    },
     playerSpawn: { x: 0, z: 9.6, yaw: 0 },
     madukaSpawn: { x: 0, z: -8.6, yaw: 0 },
     patrolRoute: [
@@ -1847,14 +1875,15 @@ export const CAMPAIGN_LEVELS: LevelDef[] = [
       { minX: -9.6, maxX: 9.6, minZ: -11.4, maxZ: -9.4, color: 0x3f2e12 },
     ],
     interactables: [
-      { id: 'pickup_fuse', kind: 'pickup', label: 'Take Sanctum Master Fuse (East)', x: 8.9, y: 0.55, z: -9.8, radius: 2.4, itemId: 'breaker_fuse' },
-      { id: 'pickup_rear_key', kind: 'pickup', label: 'Claim Official Graduation Seal Key', x: 0, y: 1.22, z: -10.1, radius: 2.5, itemId: 'rear_exit_key' },
-      { id: 'pickup_merit_memo', kind: 'npc_note', label: 'Seize Principal’s Project Merit File', x: -7.6, y: 1.05, z: -1.0, radius: 2.3, itemId: 'merit_dossier' },
+      { id: 'pickup_seal_1', kind: 'pickup', label: 'Claim Merit Seal I (West Desk)', x: -7.6, y: 1.05, z: -1.0, radius: 2.4, itemId: 'merit_seal_1' },
+      { id: 'pickup_seal_2', kind: 'pickup', label: 'Claim Merit Seal II (North-East Alcove)', x: 8.9, y: 0.55, z: -9.8, radius: 2.4, itemId: 'merit_seal_2' },
+      { id: 'pickup_seal_3', kind: 'pickup', label: 'Claim Merit Seal III (Throne Lectern)', x: 0, y: 1.22, z: -10.1, radius: 2.5, itemId: 'merit_seal_3' },
+      { id: 'pickup_merit_memo', kind: 'npc_note', label: 'Inspect Principal’s Master Merit Ledger', x: -8.9, y: 0.55, z: -9.8, radius: 2.3, itemId: 'merit_dossier' },
       { id: 'pickup_battery_1', kind: 'pickup', label: 'Grab Golden Torch Cell', x: 7.6, y: 1.05, z: -1.0, radius: 2.3, itemId: 'battery_pack' },
-      { id: 'breaker_panel', kind: 'breaker', label: 'Principal Sanctum Breaker', x: -11.4, y: 1.4, z: -6.2, radius: 2.5 },
+      { id: 'breaker_panel', kind: 'breaker', label: 'Sanctum Master Breaker (Phase 2)', x: -11.4, y: 1.4, z: -6.2, radius: 2.6 },
       { id: 'locker_1', kind: 'locker', label: 'Honor Guard Closet (West)', x: -9.8, y: 1.1, z: 1.5, radius: 2.2 },
       { id: 'locker_2', kind: 'locker', label: 'Honor Guard Closet (East)', x: 9.8, y: 1.1, z: 1.5, radius: 2.2 },
-      { id: 'rear_exit_door', kind: 'exit_door', label: 'Grand Graduation Courtyard Gate', x: 0, y: 1.4, z: 11.7, radius: 2.6 },
+      { id: 'rear_exit_door', kind: 'exit_door', label: 'Grand Graduation Courtyard Gate', x: 0, y: 1.4, z: 11.7, radius: 2.7 },
     ],
     npcs: [
       {
@@ -1866,11 +1895,11 @@ export const CAMPAIGN_LEVELS: LevelDef[] = [
         yaw: 0.6,
         behavior: 'ally',
         dialogueLines: [
-          'All 10 professors couldn’t stop you—now it’s Principal Chief Blackwood himself!',
-          'Take my supercharged battery cell and bring home that Graduation Key!',
+          'Phase 1: grab all 3 Merit Seals! Phase 2: sprint to the West Master Breaker—save [Q] Paper Planes to slow Blackwood!',
+          'Take my supercharged cell! If you run a Battery Pulse in Phase 2, it stalls the Principal long enough to throw the breaker!',
         ],
         rewardType: 'battery_boost',
-        rewardText: 'Daniel boosted your flashlight (+45% Battery)!',
+        rewardText: 'Daniel boosted your flashlight (+45% Battery) for the Sanctum!',
       },
       {
         id: 'amara',
@@ -1881,8 +1910,8 @@ export const CAMPAIGN_LEVELS: LevelDef[] = [
         yaw: 0.3,
         behavior: 'ally',
         dialogueLines: [
-          'Four laser sweepers guard the Principal’s desk—use the crimson carpet & side desks!',
-          'Snatch the Graduation Seal Key at the north throne and unlock the South Gate!',
+          'Jump low lasers and crouch or roll under high beams—lockers only hold 3 seconds during The Hunt!',
+          'High Merit & loyal allies let you broadcast Project Merit live at the South Gate!',
         ],
       },
       {
@@ -1894,11 +1923,11 @@ export const CAMPAIGN_LEVELS: LevelDef[] = [
         yaw: -0.3,
         behavior: 'ally',
         dialogueLines: [
-          'Want me to set off the West ceremonial bell to pull Principal Blackwood off-center?',
-          'Use [Q] Paper Planes and [R] Rolls—you’ve got this!',
+          'Ringing the West ceremonial gong pulls Principal Blackwood off the Seals—say the word!',
+          'Keep moving in Phase 3—5 lasers will sweep the hall on the final countdown!',
         ],
         rewardType: 'distract_maduka',
-        rewardText: 'Nneka rang the West ceremonial gong! The Principal is rushing West!',
+        rewardText: 'Nneka rang the West ceremonial gong! Principal Blackwood is distracted!',
       },
       {
         id: 'bako',
@@ -1909,8 +1938,8 @@ export const CAMPAIGN_LEVELS: LevelDef[] = [
         yaw: -0.6,
         behavior: 'guard_helper',
         dialogueLines: [
-          'I opened the outer courtyard gate—just power the Sanctum Breaker and bring the Seal Key!',
-          'Outrun the Principal and graduate with honors!',
+          'The courtyard broadcast array is wired to the South Gate—throw the West Master Breaker in Phase 2 to unlock it!',
+          'Hold nothing back now—graduate or expose Project Merit to the world!',
         ],
       },
     ],
@@ -1919,6 +1948,7 @@ export const CAMPAIGN_LEVELS: LevelDef[] = [
       { id: 'pr_beam_2', baseX: 0, baseZ: 0.2, length: 9.4, orientation: 'x', sweepAmplitude: 1.2, sweepSpeed: 1.8, beamHeight: 0.42, color: 0xef4444 },
       { id: 'pr_beam_3', baseX: 0, baseZ: -4.2, length: 9.4, orientation: 'x', sweepAmplitude: 1.15, sweepSpeed: 1.7, beamHeight: 1.12, color: 0x38bdf8 },
       { id: 'pr_beam_4', baseX: 0, baseZ: -7.5, length: 9.4, orientation: 'x', sweepAmplitude: 0.9, sweepSpeed: 1.9, beamHeight: 0.42, color: 0xf59e0b },
+      { id: 'pr_beam_5', baseX: 0, baseZ: 1.6, length: 14.0, orientation: 'z', sweepAmplitude: 3.4, sweepSpeed: 2.1, beamHeight: 0.44, color: 0xf43f5e },
     ],
     theme: {
       floorColor: 0x16121b,
@@ -1930,15 +1960,15 @@ export const CAMPAIGN_LEVELS: LevelDef[] = [
       lampColor: 0xfde047,
       chalkboardHeading: 'OFFICE OF THE PRINCIPAL · GRAD-500',
       chalkboardLines: [
-        'PRINCIPAL CHIEF O. BLACKWOOD · FINAL BOSS',
-        'DODGE 4 SANCTUM BEAMS & UNLOCK THE SEAL',
-        'ESCAPE BLACKWOOD TO GRADUATE!',
+        'PHASE 1: CLAIM 3 MERIT SEALS · DODGE PATROL BOT & 4 LASERS',
+        'PHASE 2: THE HUNT · SLOW BOSS & FLIP MASTER BREAKER',
+        'PHASE 3: 45s ESCAPE TO GATE · GRADUATE OR EXPOSE MERIT!',
       ],
       plaqueText: 'GRAND GRADUATION GATE',
     },
     victoryTitle: 'GRADUATED FROM BLACKWOOD UNIVERSITY!',
     victorySummary:
-      'You outran all 10 class lecturers AND escaped Principal Chief O. Blackwood’s Sanctum! Project Merit is exposed and your Blackwood diploma is finally yours!',
+      'You survived all three phases of The Final Exam inside Principal Blackwood’s Sanctum and claimed your future!',
   },
 ];
 

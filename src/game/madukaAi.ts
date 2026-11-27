@@ -139,6 +139,14 @@ export interface PlayerPerceptionInput {
   nearNpc?: boolean;
 }
 
+export interface BossAiOptions {
+  permanentChase?: boolean;
+  chaseSpeedScale?: number;
+  slowFactor?: number;
+  telegraphRange?: number;
+  chaseLinePool?: string[];
+}
+
 export function createMadukaBrain(
   spawn: { x: number; z: number; yaw: number } = MADUKA_SPAWN,
 ): MadukaBrainState {
@@ -236,7 +244,8 @@ export function stepMadukaAi(
   > = MADUKA_LINES,
   worldBounds: WorldBounds = WORLD_BOUNDS,
   aiOverride?: LecturerAiOverride,
-): { next: MadukaBrainState; caughtPlayer: boolean; stateChanged: boolean } {
+  bossOptions?: BossAiOptions,
+): { next: MadukaBrainState; caughtPlayer: boolean; stateChanged: boolean; lungeTelegraph: boolean } {
   const clampedDt = Math.min(Math.max(dt, 0), 0.05);
   const baseTuning = getMadukaTuning(difficulty);
   const tuning: MadukaDifficultyTuning = aiOverride
@@ -250,9 +259,11 @@ export function stepMadukaAi(
         suspicionGainRate: aiOverride.suspicionGainRate ?? baseTuning.suspicionGainRate,
       }
     : baseTuning;
-  const effectivePatrolSpeed = tuning.patrolSpeed * speedMultiplier;
-  const effectiveInvestigateSpeed = tuning.investigateSpeed * speedMultiplier;
-  const effectiveChaseSpeed = tuning.chaseSpeed * speedMultiplier;
+  const slowMult = bossOptions?.slowFactor ?? 1.0;
+  const chaseBonusScale = bossOptions?.chaseSpeedScale ?? 1.0;
+  const effectivePatrolSpeed = tuning.patrolSpeed * speedMultiplier * slowMult;
+  const effectiveInvestigateSpeed = tuning.investigateSpeed * speedMultiplier * slowMult;
+  const effectiveChaseSpeed = tuning.chaseSpeed * speedMultiplier * chaseBonusScale * slowMult;
   const prevState = brain.aiState;
 
   let next: MadukaBrainState = {
@@ -293,7 +304,21 @@ export function stepMadukaAi(
     distToPlayer <= player.noiseRadius * tuning.hearingScale;
 
   // 2. Perception -> State Transitions
-  if (hasLos) {
+  if (bossOptions?.permanentChase) {
+    next.aiState = 'CHASE';
+    next.suspicion = 100;
+    next.stateTimer = 9.0;
+    if (!player.playerHidden || next.lastKnownPlayerX === null || next.lastKnownPlayerZ === null) {
+      next.lastKnownPlayerX = player.playerX;
+      next.lastKnownPlayerZ = player.playerZ;
+      next.targetX = player.playerX;
+      next.targetZ = player.playerZ;
+    }
+    if (prevState !== 'CHASE' && bossOptions.chaseLinePool && bossOptions.chaseLinePool.length > 0) {
+      chooseLine(bossOptions.chaseLinePool);
+      next.lineTimer = 3.2;
+    }
+  } else if (hasLos) {
     const closeness = Math.max(0.25, 1 - distToPlayer / Math.max(1, effectiveSightRange));
     const nearNpcMult =
       player.nearNpc && aiOverride?.suspicionNearNpcScale
@@ -422,7 +447,12 @@ export function stepMadukaAi(
 
     case 'CHASE': {
       // Catch check (never catches player locked inside a locker unless caught entering!)
-      if (!player.playerHidden && distToPlayer <= 1.25 && hasLos && next.catchCooldown <= 0) {
+      const canBossGrabThroughHunt =
+        Boolean(bossOptions?.permanentChase) &&
+        !player.playerHidden &&
+        distToPlayer <= 1.25 &&
+        next.catchCooldown <= 0;
+      if ((!player.playerHidden && distToPlayer <= 1.25 && hasLos && next.catchCooldown <= 0) || canBossGrabThroughHunt) {
         caughtPlayer = true;
         break;
       }
@@ -434,7 +464,7 @@ export function stepMadukaAi(
       next.z = moved.z;
       next.yaw = moved.yaw;
 
-      if (!hasLos) {
+      if (!hasLos && !bossOptions?.permanentChase) {
         next.stateTimer -= clampedDt;
         if (moved.arrived || next.stateTimer <= 0) {
           next.aiState = 'SEARCH';
@@ -489,9 +519,16 @@ export function stepMadukaAi(
     }
   }
 
+  const lungeTelegraph =
+    next.aiState === 'CHASE' &&
+    !player.playerHidden &&
+    !caughtPlayer &&
+    distToPlayer <= (bossOptions?.telegraphRange ?? 3.6);
+
   return {
     next,
     caughtPlayer,
     stateChanged: next.aiState !== prevState,
+    lungeTelegraph,
   };
 }

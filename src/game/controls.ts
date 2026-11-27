@@ -5,6 +5,8 @@ export interface ControlSettings {
   autoSprintJoystick: boolean; // Push mobile thumbstick to outer rim to sprint
   sprintToggleMode: boolean; // Laptop comfort: tap Shift to toggle sprint instead of holding
   showConfessionals: boolean; // Reality-show camera captions at level start & end
+  reduceScreenShake: boolean; // Accessibility: disables boss lunge camera shake
+  reduceFlashing: boolean; // Accessibility: softens red emergency flashes & flicker
 }
 
 const CONTROL_SETTINGS_KEY = 'blackwood_controls_v1';
@@ -16,6 +18,8 @@ export const DEFAULT_CONTROL_SETTINGS: ControlSettings = {
   autoSprintJoystick: true,
   sprintToggleMode: false,
   showConfessionals: true,
+  reduceScreenShake: false,
+  reduceFlashing: false,
 };
 
 export function clampSensitivity(value: number, min = 0.3, max = 2.0): number {
@@ -39,6 +43,8 @@ export function loadControlSettings(storage?: Storage): ControlSettings {
       sprintToggleMode: Boolean(parsed.sprintToggleMode),
       showConfessionals:
         typeof parsed.showConfessionals === 'boolean' ? parsed.showConfessionals : true,
+      reduceScreenShake: Boolean(parsed.reduceScreenShake),
+      reduceFlashing: Boolean(parsed.reduceFlashing),
     };
   } catch {
     return { ...DEFAULT_CONTROL_SETTINGS };

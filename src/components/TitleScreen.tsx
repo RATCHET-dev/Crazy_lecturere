@@ -652,6 +652,36 @@ export function TitleScreen({
                   className="accent-[#d99b43]"
                 />
               </label>
+
+              <label className="flex items-center justify-between gap-2 px-2 py-1.5 rounded bg-[#090b0f] border border-white/10 text-[#cfd4da] cursor-pointer">
+                <span>Reduce Screen Shake</span>
+                <input
+                  type="checkbox"
+                  checked={controlSettings.reduceScreenShake}
+                  onChange={(e) =>
+                    onControlSettingsChange({
+                      ...controlSettings,
+                      reduceScreenShake: e.target.checked,
+                    })
+                  }
+                  className="accent-[#d99b43]"
+                />
+              </label>
+
+              <label className="flex items-center justify-between gap-2 px-2 py-1.5 rounded bg-[#090b0f] border border-white/10 text-[#cfd4da] cursor-pointer">
+                <span>Reduce Flashing</span>
+                <input
+                  type="checkbox"
+                  checked={controlSettings.reduceFlashing}
+                  onChange={(e) =>
+                    onControlSettingsChange({
+                      ...controlSettings,
+                      reduceFlashing: e.target.checked,
+                    })
+                  }
+                  className="accent-[#d99b43]"
+                />
+              </label>
             </div>
           </section>
         )}
