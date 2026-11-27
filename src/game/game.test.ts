@@ -6,14 +6,33 @@ import {
   hasLineOfSight,
   resolvePlayerCollision,
 } from './worldLayout';
-import { createMadukaBrain, stepMadukaAi } from './madukaAi';
+import { createMadukaBrain, pickRandomLine, stepMadukaAi } from './madukaAi';
 import {
   createDefaultSave,
   getHighestUnlockedLevel,
   isLevelUnlocked,
   loadGameProgress,
+  migrateSavePayload,
   saveGameProgress,
 } from './saveSystem';
+import {
+  applyMeritPenalty,
+  awardRunMerit,
+  buildL4AllyChoiceModal,
+  computeMissionVictoryMerit,
+  createMissionRuntime,
+  getConfessionalForLevel,
+  getMissionHudSummary,
+  handleBreakerSequenceInteract,
+  handleMissionInteract,
+  isExitAllowedByMission,
+  notifyBeamHit,
+  notifyPaperPlaneDistract,
+  reprogramRepairBot,
+  resolveMissionChoice,
+  stepMissionRuntime,
+  toggleHelperBotPause,
+} from './missions';
 import {
   PLAYABLE_AVATARS,
   createPaperAirplane,
@@ -397,6 +416,8 @@ test('10 class levels + Principal finale have valid geometry, unique themes, and
       lvl.playerSpawn.z,
       0.42,
       lvl.colliders,
+      undefined,
+      lvl.worldBounds,
     );
     assert.ok(
       Math.hypot(pSpawnCheck.x - lvl.playerSpawn.x, pSpawnCheck.z - lvl.playerSpawn.z) < 0.05,
@@ -408,6 +429,8 @@ test('10 class levels + Principal finale have valid geometry, unique themes, and
       lvl.madukaSpawn.z,
       0.42,
       lvl.colliders,
+      undefined,
+      lvl.worldBounds,
     );
     assert.ok(
       Math.hypot(mSpawnCheck.x - lvl.madukaSpawn.x, mSpawnCheck.z - lvl.madukaSpawn.z) < 0.05,
@@ -417,7 +440,14 @@ test('10 class levels + Principal finale have valid geometry, unique themes, and
     // Every NPC must sit outside colliders
     for (const npc of lvl.npcs) {
       npcsSeen.add(npc.id);
-      const npcCheck = resolvePlayerCollision(npc.x, npc.z, 0.42, lvl.colliders);
+      const npcCheck = resolvePlayerCollision(
+        npc.x,
+        npc.z,
+        0.42,
+        lvl.colliders,
+        undefined,
+        lvl.worldBounds,
+      );
       assert.ok(
         Math.hypot(npcCheck.x - npc.x, npcCheck.z - npc.z) < 0.05,
         `Level ${lvl.id} NPC ${npc.name} overlaps collider`,
@@ -734,6 +764,7 @@ test('control settings persist and load separate phone touch & laptop sensitivit
   assert.deepEqual(loadControlSettings(mockStorage), DEFAULT_CONTROL_SETTINGS);
   assert.equal(DEFAULT_CONTROL_SETTINGS.touchSensitivity, 0.75);
   assert.equal(DEFAULT_CONTROL_SETTINGS.lookSensitivity, 1.0);
+  assert.equal(DEFAULT_CONTROL_SETTINGS.showConfessionals, true);
 
   saveControlSettings(
     {
@@ -742,6 +773,7 @@ test('control settings persist and load separate phone touch & laptop sensitivit
       invertY: true,
       autoSprintJoystick: false,
       sprintToggleMode: true,
+      showConfessionals: false,
     },
     mockStorage,
   );
@@ -752,6 +784,7 @@ test('control settings persist and load separate phone touch & laptop sensitivit
   assert.equal(loaded.invertY, true);
   assert.equal(loaded.autoSprintJoystick, false);
   assert.equal(loaded.sprintToggleMode, true);
+  assert.equal(loaded.showConfessionals, false);
 });
 
 test('tutorial LVL 00 has safe open spawns/NPCs, required escape props, and progressive checklist steps', () => {
@@ -816,6 +849,888 @@ test('tutorial LVL 00 has safe open spawns/NPCs, required escape props, and prog
   assert.equal(summary.completedCount, 4);
   assert.equal(summary.allPreExitDone, true);
 });
+
+test('Level 1 Faculty of Information Technology has 40x44m layout, 2-min break, 12 roaming NPCs, and 4 secret assignment spots', () => {
+  const lvl1 = getLevelDef(1);
+  assert.equal(lvl1.title, 'Faculty of Information Technology');
+  assert.equal(lvl1.breakSeconds, 120);
+  assert.equal(lvl1.startsInLockdown, false);
+  assert.ok(lvl1.worldBounds, 'Level 1 should define expanded Faculty of IT worldBounds');
+  assert.ok(lvl1.worldBounds.maxX - lvl1.worldBounds.minX >= 38);
+  assert.ok(lvl1.worldBounds.maxZ - lvl1.worldBounds.minZ >= 42);
+
+  // Server racks & 4 multi-wing rooms exist
+  assert.ok(lvl1.colliders.some((c) => c.kind === 'server_rack'));
+  assert.equal(lvl1.npcs.length, 12);
+  assert.ok(lvl1.npcs.every((n) => (n.patrolSpan ?? 0) > 0), 'All 12 Level 1 NPCs should actively roam');
+  assert.ok(
+    lvl1.npcs.filter((n) => n.assignmentClue).length >= 4,
+    'Multiple Level 1 NPCs should provide dynamic clues to the hidden assignment',
+  );
+  assert.ok(
+    lvl1.npcs.some((n) => n.rewardType === 'speed_sprint_refill') &&
+      lvl1.npcs.some((n) => n.rewardType === 'battery_boost') &&
+      lvl1.npcs.some((n) => n.rewardType === 'distract_maduka'),
+    'Level 1 NPCs should participate with sprint refills, battery boosts, and distractions',
+  );
+
+  const spots = lvl1.hiddenAssignmentSpots ?? [];
+  assert.equal(spots.length, 4);
+  for (const spot of spots) {
+    const check = resolvePlayerCollision(
+      spot.x,
+      spot.z,
+      0.42,
+      lvl1.colliders,
+      undefined,
+      lvl1.worldBounds,
+    );
+    assert.ok(
+      Math.hypot(check.x - spot.x, check.z - spot.z) < 0.05,
+      `Hidden assignment spot ${spot.id} overlaps collider`,
+    );
+  }
+
+  // Maduka AI navigates cleanly inside expanded Faculty bounds
+  let brain = createMadukaBrain(lvl1.madukaSpawn);
+  for (let i = 0; i < 40; i++) {
+    const step = stepMadukaAi(
+      brain,
+      {
+        playerX: -12,
+        playerZ: 14,
+        playerCrouching: false,
+        playerHidden: false,
+        flashlightOn: true,
+        hallLit: true,
+        noiseRadius: 0,
+      },
+      'standard',
+      0.05,
+      lvl1.colliders,
+      lvl1.patrolRoute,
+      lvl1.madukaSpeedMultiplier,
+      undefined,
+      lvl1.worldBounds,
+    );
+    brain = step.next;
+    assert.ok(
+      brain.x >= lvl1.worldBounds.minX &&
+        brain.x <= lvl1.worldBounds.maxX &&
+        brain.z >= lvl1.worldBounds.minZ &&
+        brain.z <= lvl1.worldBounds.maxZ,
+    );
+  }
+});
+
+test('Stage 1 save migration upgrades v1 saves cleanly to v2 with Merit and TrustFlags defaults', () => {
+  const legacyV1 = {
+    version: 1,
+    savedAt: '2026-01-01T00:00:00.000Z',
+    profile: {
+      avatarId: 'amara',
+      name: 'Amara',
+      jacketColor: '#2563eb',
+      rank: 'B',
+    },
+    difficulty: 'honors',
+    lecturerId: 'misa',
+    chapterReached: 3,
+    bestChapter1TimeSec: 84,
+    evidenceCollected: 1,
+    completedLevels: [1, 2],
+    bestTimesByLevel: { '1': 84, '2': 95 },
+    tutorialCompleted: true,
+  };
+
+  const migrated = migrateSavePayload(legacyV1);
+  assert.ok(migrated);
+  assert.equal(migrated.version, 2);
+  assert.deepEqual(migrated.completedLevels, [1, 2]);
+  assert.equal(migrated.meritPoints, 0);
+  assert.deepEqual(migrated.bestMeritByLevel, {});
+  assert.deepEqual(migrated.trustFlags, {});
+
+  const store = new Map<string, string>();
+  const mockStorage = {
+    getItem: (k: string) => store.get(k) ?? null,
+    setItem: (k: string, v: string) => store.set(k, v),
+    removeItem: (k: string) => store.delete(k),
+    clear: () => store.clear(),
+    key: () => null,
+    length: 0,
+  } as Storage;
+
+  saveGameProgress(
+    {
+      ...migrated,
+      meritPoints: 185,
+      bestMeritByLevel: { 1: 85, 2: 100 },
+      trustFlags: { l4Ally: 'bako', l5BotReprogrammed: true },
+    },
+    mockStorage,
+  );
+  const loaded = loadGameProgress(mockStorage);
+  assert.ok(loaded);
+  assert.equal(loaded.version, 2);
+  assert.equal(loaded.meritPoints, 185);
+  assert.equal(loaded.bestMeritByLevel[2], 100);
+  assert.equal(loaded.trustFlags.l4Ally, 'bako');
+  assert.equal(loaded.trustFlags.l5BotReprogrammed, true);
+});
+
+test('Stage 1 pickRandomLine avoids repeating the last spoken line and per-lecturer AI override alters Mrs. Misa tuning', () => {
+  const pool = ['Line A', 'Line B', 'Line C'];
+  let last: string | null = 'Line A';
+  for (let i = 0; i < 12; i++) {
+    const picked = pickRandomLine(pool, last, () => 0);
+    assert.notEqual(picked, last, 'pickRandomLine should never repeat lastLine when alternatives exist');
+    last = picked;
+  }
+
+  // Mrs. Misa has keen hearing (1.55x) and narrow FOV (58 deg); Prof. Maduka has no override
+  const maduka = getLecturerDef('maduka');
+  const misa = getLecturerDef('misa');
+  assert.equal(maduka.aiOverride, undefined);
+  assert.ok(misa.aiOverride);
+  assert.equal(misa.aiOverride.hearingScale, 1.55);
+  assert.equal(misa.aiOverride.fovDeg, 58);
+
+  // Off-angle at ~38 deg: Maduka (95 deg FOV -> half 47.5 deg) spots player, Misa (58 deg -> half 29 deg) does not!
+  const bBase = { ...createMadukaBrain(), x: 0, z: -6.0, yaw: 0 };
+  const inputOffAngle = {
+    playerX: 4.7,
+    playerZ: 0.0,
+    playerCrouching: false,
+    playerHidden: false,
+    flashlightOn: true,
+    hallLit: true,
+    noiseRadius: 0,
+  };
+  const madukaRes = stepMadukaAi(
+    bBase,
+    inputOffAngle,
+    'standard',
+    0.1,
+    LEVEL_COLLIDERS,
+    undefined,
+    1.0,
+    maduka.lines,
+    undefined,
+    maduka.aiOverride,
+  );
+  const misaRes = stepMadukaAi(
+    bBase,
+    inputOffAngle,
+    'standard',
+    0.1,
+    LEVEL_COLLIDERS,
+    undefined,
+    1.0,
+    misa.lines,
+    undefined,
+    misa.aiOverride,
+  );
+  assert.ok(madukaRes.next.suspicion > 0, 'Maduka wide cone should detect at ~38 deg');
+  assert.equal(misaRes.next.suspicion, 0, 'Mrs. Misa narrow 58 deg FOV should miss ~38 deg off-axis');
+
+  // Distant footstep noise (~10.5m) with noiseRadius=8: Misa hears (8*1.55=12.4m), Maduka does not
+  const inputFarNoise = {
+    playerX: 0,
+    playerZ: 4.5,
+    playerCrouching: false,
+    playerHidden: false,
+    flashlightOn: false,
+    hallLit: false,
+    noiseRadius: 8.0,
+  };
+  const madukaHear = stepMadukaAi(
+    bBase,
+    inputFarNoise,
+    'standard',
+    0.1,
+    LEVEL_COLLIDERS,
+    undefined,
+    1.0,
+    maduka.lines,
+    undefined,
+    maduka.aiOverride,
+  );
+  const misaHear = stepMadukaAi(
+    bBase,
+    inputFarNoise,
+    'standard',
+    0.1,
+    LEVEL_COLLIDERS,
+    undefined,
+    1.0,
+    misa.lines,
+    undefined,
+    misa.aiOverride,
+  );
+  assert.equal(madukaHear.next.aiState, 'PATROL');
+  assert.equal(misaHear.next.aiState, 'SUSPICIOUS');
+  assert.ok(misaHear.next.suspicion > 0);
+});
+
+test('Stage 1 missions L1-L3 handle Merit, Social Experiment collect_in_order + solitary reveal, Gravity Lab race + no-floor bonus, and Confessionals', () => {
+  // L1 Merit & Confessional
+  const lvl1 = getLevelDef(1);
+  const s1 = createMissionRuntime(lvl1, 'standard');
+  assert.equal(awardRunMerit(s1, 'ally_daniel', 10), 10);
+  assert.equal(awardRunMerit(s1, 'ally_daniel', 10), 0, 'Duplicate milestone must not re-award');
+  const v1 = computeMissionVictoryMerit(s1, 0, 2);
+  assert.ok(v1.totalRunMerit >= 95);
+  assert.ok(getConfessionalForLevel(lvl1, 'start', 'Tunde', 0)?.text.length);
+  assert.ok(getConfessionalForLevel(lvl1, 'end', 'Tunde', 160)?.text.length);
+
+  // L2 Social Experiment: plaque, wrong-order reset, correct order unlocks exit without breaker power, solitary warning
+  const lvl2 = getLevelDef(2);
+  assert.equal(lvl2.requiresPowerRestore, false);
+  const s2 = createMissionRuntime(lvl2, 'standard');
+  const plaque = lvl2.interactables.find((i) => i.kind === 'plaque')!;
+  const book1 = lvl2.interactables.find((i) => i.itemId === 'soc_book_durkheim')!;
+  const book2 = lvl2.interactables.find((i) => i.itemId === 'soc_book_deviance')!;
+  const book3 = lvl2.interactables.find((i) => i.itemId === 'soc_book_herd')!;
+  assert.ok(plaque && book1 && book2 && book3);
+
+  const plaqueRes = handleMissionInteract(s2, plaque, lvl2);
+  assert.equal(plaqueRes.handled, true);
+  assert.equal(plaqueRes.meritDelta, 10);
+
+  // Out of order first (book2 before book1)
+  const wrongFirst = handleMissionInteract(s2, book2, lvl2);
+  assert.equal(wrongFirst.resetOrder, true);
+  assert.equal(s2.collectedOrder.length, 0);
+
+  // Correct order: Vol I -> Vol II -> Vol III
+  const ok1 = handleMissionInteract(s2, book1, lvl2);
+  assert.equal(ok1.handled, true);
+  assert.equal(s2.solitaryRuleRevealed, true, 'Mid-level twist reveals after first book');
+
+  const solitaryStep = stepMissionRuntime(s2, {
+    dt: 0.1,
+    playerX: 0,
+    playerZ: 0,
+    playerHidden: false,
+    grounded: true,
+    surface: 'concrete_tile',
+    nearestAllyDistance: 9.0,
+    lecturerState: 'SUSPICIOUS',
+    lockdownTriggered: true,
+    alertsTriggered: 0,
+    level: lvl2,
+    difficulty: 'standard',
+  });
+  assert.equal(solitaryStep.solitaryWarning, true);
+  assert.ok((solitaryStep.forceAlertSpike ?? 0) > 0);
+
+  // Wrong Vol III after Vol I resets sequence and hides -> unhides Vol I
+  const wrongMid = handleMissionInteract(s2, book3, lvl2);
+  assert.equal(wrongMid.resetOrder, true);
+  assert.deepEqual(wrongMid.unhideInteractableIds, [book1.id]);
+
+  // Complete full sequence
+  handleMissionInteract(s2, book1, lvl2);
+  handleMissionInteract(s2, book2, lvl2);
+  const ok3 = handleMissionInteract(s2, book3, lvl2);
+  assert.equal(ok3.handled, true);
+  assert.equal(s2.primaryComplete, true);
+  const gateL2 = isExitAllowedByMission(s2, lvl2, true, false, true);
+  assert.equal(gateL2.allowed, true, 'L2 should unlock without power restoration once 3 books + key collected');
+
+  // L3 Gravity Lab: timed_race countdown, Victor movement, floor bonus, paper plane intro hint
+  const lvl3 = getLevelDef(3);
+  assert.equal(lvl3.requiresPowerRestore, false);
+  const s3 = createMissionRuntime(lvl3, 'standard');
+  assert.ok(s3.raceSecondsRemaining && s3.raceSecondsRemaining > 0);
+  assert.ok(lvl3.mission?.paperPlaneIntroHint);
+
+  // Walking on wood_desk preserves floor bonus
+  const startVictorZ = s3.victorZ;
+  stepMissionRuntime(s3, {
+    dt: 1.0,
+    playerX: 0,
+    playerZ: -6,
+    playerHidden: false,
+    grounded: true,
+    surface: 'wood_desk',
+    nearestAllyDistance: 5,
+    lecturerState: 'PATROL',
+    lockdownTriggered: true,
+    alertsTriggered: 0,
+    level: lvl3,
+    difficulty: 'standard',
+  });
+  assert.equal(s3.bonusStatus, 'active');
+  assert.ok(s3.victorZ !== startVictorZ || s3.victorX !== lvl3.npcs.find((n) => n.id === 'victor')!.x);
+
+  // Touching concrete floor fails floor-is-detention bonus
+  stepMissionRuntime(s3, {
+    dt: 0.5,
+    playerX: 0,
+    playerZ: 0,
+    playerHidden: false,
+    grounded: true,
+    surface: 'concrete_tile',
+    nearestAllyDistance: 5,
+    lecturerState: 'PATROL',
+    lockdownTriggered: true,
+    alertsTriggered: 0,
+    level: lvl3,
+    difficulty: 'standard',
+  });
+  assert.equal(s3.bonusStatus, 'failed');
+
+  // Finishing while Victor has not finished eliminates Victor & awards bonus merit
+  const v3 = computeMissionVictoryMerit(s3, 0, 1);
+  assert.equal(v3.victorEliminated, true);
+  assert.ok(getConfessionalForLevel(lvl3, 'end', 'Tunde', 100, true)?.text.includes('Victor'));
+
+  // Timeout triggers elimination fail
+  const s3Timeout = createMissionRuntime(lvl3, 'honors');
+  const failStep = stepMissionRuntime(s3Timeout, {
+    dt: (s3Timeout.raceSecondsRemaining ?? 60) + 1,
+    playerX: 0,
+    playerZ: 0,
+    playerHidden: false,
+    grounded: true,
+    surface: 'carpet',
+    nearestAllyDistance: 5,
+    lecturerState: 'PATROL',
+    lockdownTriggered: true,
+    alertsTriggered: 0,
+    level: lvl3,
+    difficulty: 'honors',
+  });
+  assert.equal(failStep.triggerRaceFail, true);
+  assert.equal(getMissionHudSummary(s3, lvl3, true, false, false).raceSeconds !== null, true);
+});
+
+test('Stage 2 L4 THE TRIAL handles Bako/Daniel ally trust flags, shortcut fuse grant, and courtroom sprinting objection', () => {
+  const lvl4 = getLevelDef(4);
+  assert.equal(lvl4.requiresPowerRestore, true);
+  assert.ok(lvl4.mission?.objectionZone);
+  assert.ok(lvl4.mission?.paperPlaneIntroHint);
+
+  // Choosing Daniel grants fuse + shortcut pass + sets trustFlags.l4Ally = 'daniel'
+  const s4Daniel = createMissionRuntime(lvl4, 'standard');
+  s4Daniel.activeChoiceModal = buildL4AllyChoiceModal();
+  const resDaniel = resolveMissionChoice(s4Daniel, 'daniel');
+  assert.equal(resDaniel.handled, true);
+  assert.equal(s4Daniel.l4AllyChosen, 'daniel');
+  assert.equal(s4Daniel.pendingTrustFlags.l4Ally, 'daniel');
+  assert.ok(resDaniel.grantItems?.includes('breaker_fuse'));
+  assert.ok(resDaniel.grantItems?.includes('law_shortcut_pass'));
+  assert.equal(resDaniel.batteryBoost, 35);
+
+  // Choosing Bako sets intercom decoy & trustFlags.l4Ally = 'bako'
+  const s4Bako = createMissionRuntime(lvl4, 'standard');
+  s4Bako.activeChoiceModal = buildL4AllyChoiceModal();
+  const resBako = resolveMissionChoice(s4Bako, 'bako');
+  assert.equal(resBako.handled, true);
+  assert.equal(s4Bako.l4AllyChosen, 'bako');
+  assert.equal(s4Bako.pendingTrustFlags.l4Ally, 'bako');
+  assert.ok(resBako.distractLecturerTo);
+
+  // Walking inside objectionZone does NOT trigger objection
+  const walkStep = stepMissionRuntime(s4Bako, {
+    dt: 0.1,
+    playerX: 0,
+    playerZ: 0,
+    playerHidden: false,
+    playerSprinting: false,
+    grounded: true,
+    surface: 'carpet',
+    nearestAllyDistance: 4,
+    lecturerState: 'PATROL',
+    lockdownTriggered: true,
+    alertsTriggered: 0,
+    level: lvl4,
+    difficulty: 'standard',
+  });
+  assert.equal(Boolean(walkStep.triggerObjectionFlash), false);
+  assert.equal(s4Bako.bonusStatus, 'active');
+
+  // Sprinting inside objectionZone triggers Spotlight OBJECTION!, alert spike & fails bonus
+  const sprintStep = stepMissionRuntime(s4Bako, {
+    dt: 0.1,
+    playerX: 0,
+    playerZ: 0,
+    playerHidden: false,
+    playerSprinting: true,
+    grounded: true,
+    surface: 'carpet',
+    nearestAllyDistance: 4,
+    lecturerState: 'PATROL',
+    lockdownTriggered: true,
+    alertsTriggered: 0,
+    level: lvl4,
+    difficulty: 'standard',
+  });
+  assert.equal(sprintStep.triggerObjectionFlash, true);
+  assert.ok((sprintStep.forceAlertSpike ?? 0) > 0);
+  assert.equal(s4Bako.bonusStatus, 'failed');
+});
+
+test('Stage 2 L5 ROGUE ROBOT unlocks exit via 3 terminals without breaker, patrols & alerts when rogue, and flips to Ally Decoy when reprogrammed', () => {
+  const lvl5 = getLevelDef(5);
+  assert.equal(lvl5.requiresPowerRestore, false);
+  const s5 = createMissionRuntime(lvl5, 'standard', { l4Ally: 'daniel' });
+
+  // L4 trust flag changes L5 opening confessional dynamically
+  const l5Confessional = getConfessionalForLevel(lvl5, 'start', 'Tunde', 50, false, { l4Ally: 'daniel' });
+  assert.ok(l5Confessional?.text.includes('Daniel'));
+  const l5BakoConfessional = getConfessionalForLevel(lvl5, 'start', 'Tunde', 50, false, { l4Ally: 'bako' });
+  assert.ok(l5BakoConfessional?.text.includes('Bako'));
+
+  // Rogue Repair-Bot alerts when player is within 4m and not hidden
+  const botAlertStep = stepMissionRuntime(s5, {
+    dt: 0.1,
+    playerX: s5.botX + 1.5,
+    playerZ: s5.botZ,
+    playerHidden: false,
+    grounded: true,
+    surface: 'concrete_tile',
+    nearestAllyDistance: 5,
+    lecturerState: 'PATROL',
+    lockdownTriggered: true,
+    alertsTriggered: 0,
+    level: lvl5,
+    difficulty: 'standard',
+  });
+  assert.ok((botAlertStep.forceAlertSpike ?? 0) > 0);
+
+  // Hack all 3 terminals -> exit opens with key (powerRestored = false)
+  const terms = lvl5.interactables.filter((i) => i.kind === 'terminal');
+  assert.equal(terms.length, 3);
+  for (const term of terms) {
+    const res = handleMissionInteract(s5, term, lvl5);
+    assert.equal(res.handled, true);
+  }
+  assert.equal(s5.primaryComplete, true);
+  assert.equal(isExitAllowedByMission(s5, lvl5, true, false, true).allowed, true);
+
+  // Reprogramming Repair-Bot awards 45 Merit, sets trustFlags.l5BotReprogrammed, and emits ally decoy pings
+  const reprog = reprogramRepairBot(s5);
+  assert.equal(reprog.handled, true);
+  assert.equal(reprog.meritDelta, 45);
+  assert.equal(s5.botReprogrammed, true);
+  assert.equal(s5.bonusStatus, 'complete');
+  assert.equal(s5.pendingTrustFlags.l5BotReprogrammed, true);
+
+  s5.botDecoyTimer = 0;
+  const decoyStep = stepMissionRuntime(s5, {
+    dt: 0.05,
+    playerX: 0,
+    playerZ: 9.0,
+    playerHidden: false,
+    grounded: true,
+    surface: 'carpet',
+    nearestAllyDistance: 3,
+    lecturerState: 'PATROL',
+    lockdownTriggered: true,
+    alertsTriggered: 0,
+    level: lvl5,
+    difficulty: 'standard',
+  });
+  assert.ok(decoyStep.botDecoyAt);
+});
+
+test('Stage 2 L6 COOKING CHALLENGE collects 4 ingredients unseen without power, penalizes if spotted, and sabotages Victor’s tray', () => {
+  const lvl6 = getLevelDef(6);
+  assert.equal(lvl6.requiresPowerRestore, false);
+  const s6 = createMissionRuntime(lvl6, 'standard', { l4Ally: 'bako' });
+
+  const l6Confessional = getConfessionalForLevel(lvl6, 'start', 'Tunde', 80, false, { l4Ally: 'bako' });
+  assert.ok(l6Confessional?.text.includes('Mr. Bako'));
+
+  const ingredients = lvl6.interactables.filter((i) => i.itemId?.startsWith('nut_ing_'));
+  assert.equal(ingredients.length, 4);
+
+  // Cannot exit until all 4 ingredients collected
+  handleMissionInteract(s6, ingredients[0], lvl6);
+  assert.equal(isExitAllowedByMission(s6, lvl6, true, false, true).allowed, false);
+
+  for (let i = 1; i < ingredients.length; i++) {
+    handleMissionInteract(s6, ingredients[i], lvl6);
+  }
+  assert.equal(s6.primaryComplete, true);
+  assert.equal(isExitAllowedByMission(s6, lvl6, true, false, true).allowed, true);
+
+  // Spotted penalty applies once and reduces run Merit cleanly
+  const meritBefore = s6.meritEarnedThisRun;
+  const seenStep = stepMissionRuntime(s6, {
+    dt: 0.1,
+    playerX: 0,
+    playerZ: 0,
+    playerHidden: false,
+    grounded: true,
+    surface: 'carpet',
+    nearestAllyDistance: 4,
+    lecturerState: 'CHASE',
+    lockdownTriggered: true,
+    alertsTriggered: 1,
+    level: lvl6,
+    difficulty: 'standard',
+  });
+  assert.ok(seenStep.toastSpeaker?.includes('-10 MERIT'));
+  assert.equal(s6.meritEarnedThisRun, meritBefore - 10);
+
+  // Sabotage Victor's tray awards +35 Merit and completes bonus
+  const tray = lvl6.interactables.find((i) => i.kind === 'sabotage_tray')!;
+  assert.ok(tray);
+  const sabRes = handleMissionInteract(s6, tray, lvl6);
+  assert.equal(sabRes.handled, true);
+  assert.equal(sabRes.meritDelta, 35);
+  assert.equal(s6.traySabotaged, true);
+  assert.equal(s6.bonusStatus, 'complete');
+});
+
+test('Stage 2 L7 THE AUDIT enforces Danjuma lit-room vision override, 3 ledger clues, wrong-guess Merit penalty, and right accusation trust persistence', () => {
+  const lvl7 = getLevelDef(7);
+  assert.equal(lvl7.ambientLit, true);
+  assert.equal(lvl7.requiresPowerRestore, false);
+
+  const danjuma = getLecturerDef('danjuma');
+  const maduka = getLecturerDef('maduka');
+  assert.ok(danjuma.aiOverride);
+  assert.equal(danjuma.aiOverride.sightRangeLit, 22.5);
+
+  // At 20m in a lit room, Danjuma spots player while baseline Maduka (16m lit range) does not
+  const farLitBrain = { ...createMadukaBrain(), x: 0, z: -10.0, yaw: 0 };
+  const farLitInput = {
+    playerX: 0,
+    playerZ: 10.0,
+    playerCrouching: false,
+    playerHidden: false,
+    flashlightOn: false,
+    hallLit: true,
+    noiseRadius: 0,
+  };
+  const madukaFar = stepMadukaAi(
+    farLitBrain,
+    farLitInput,
+    'standard',
+    0.1,
+    lvl7.colliders,
+    undefined,
+    1.0,
+    maduka.lines,
+    lvl7.worldBounds,
+    maduka.aiOverride,
+  );
+  const danjumaFar = stepMadukaAi(
+    farLitBrain,
+    farLitInput,
+    'standard',
+    0.1,
+    lvl7.colliders,
+    undefined,
+    1.0,
+    danjuma.lines,
+    lvl7.worldBounds,
+    danjuma.aiOverride,
+  );
+  assert.equal(madukaFar.next.suspicion, 0, 'Maduka 16m lit cap should not spot at 20m');
+  assert.ok(danjumaFar.next.suspicion > 0, 'Danjuma 22.5m lit override should spot across Vault at 20m');
+
+  // Audit mission: desk refuses modal before 3 clues collected
+  const s7 = createMissionRuntime(lvl7, 'standard', {}, 1); // runNonce=1 -> amara is traitor
+  assert.equal(s7.traitorNpcId, 'amara');
+  const desk = lvl7.interactables.find((i) => i.kind === 'confront_desk')!;
+  const earlyDesk = handleMissionInteract(s7, desk, lvl7);
+  assert.equal(earlyDesk.openChoiceModal, undefined);
+
+  const clues = lvl7.interactables.filter((i) => i.itemId?.startsWith('eco_ledger_clue_'));
+  assert.equal(clues.length, 3);
+  for (const clue of clues) {
+    const cRes = handleMissionInteract(s7, clue, lvl7);
+    assert.equal(cRes.handled, true);
+    assert.ok(cRes.toastText?.length);
+  }
+  assert.equal(applyMeritPenalty(s7, 0), 0);
+
+  // Confront desk now opens L7 modal
+  const readyDesk = handleMissionInteract(s7, desk, lvl7);
+  assert.ok(readyDesk.openChoiceModal);
+  assert.equal(readyDesk.openChoiceModal.kind, 'l7_confront');
+
+  // Wrong accusation deducts 20 Merit, raises alert spike, and fails bonus
+  const wrongRes = resolveMissionChoice(s7, 'nneka');
+  assert.equal(wrongRes.correct, false);
+  assert.equal(wrongRes.meritDelta, -20);
+  assert.ok((wrongRes.forceAlertSpike ?? 0) > 0);
+  assert.equal(s7.bonusStatus, 'failed');
+  assert.equal(s7.primaryComplete, false);
+
+  // Re-open and pick true informant (amara) -> unlocks exit & sets trustFlags.l7Accused
+  handleMissionInteract(s7, desk, lvl7);
+  const rightRes = resolveMissionChoice(s7, 'amara');
+  assert.equal(rightRes.correct, true);
+  assert.equal(rightRes.meritDelta, 45);
+  assert.equal(s7.primaryComplete, true);
+  assert.equal(s7.pendingTrustFlags.l7Accused, 'amara');
+  assert.equal(isExitAllowedByMission(s7, lvl7, true, false, true).allowed, true);
+});
+
+test('Stage 3 L8 CIRCUIT BREAKER enforces Adeyemi dark/flashlight AI override, Light-Bot escort & noise pause, and 1->2->3 breaker order', () => {
+  const lvl8 = getLevelDef(8);
+  assert.equal(lvl8.requiresPowerRestore, false);
+
+  const adeyemi = getLecturerDef('adeyemi');
+  const maduka = getLecturerDef('maduka');
+  assert.ok(adeyemi.aiOverride);
+  assert.equal(adeyemi.aiOverride.sightRangeDark, 4.5);
+  assert.equal(adeyemi.aiOverride.flashlightSightBonus, 11.0);
+
+  // Use open room colliders (no interior wall occlusion) to isolate sightRangeDark + flashlightSightBonus
+  const openRoom = lvl8.colliders.filter((c) => c.kind === 'wall' && c.id.startsWith('wall_'));
+  const aiBrain = { ...createMadukaBrain(), x: 0, z: -10.0, yaw: 0 };
+
+  // At 7m in pitch black with flashlight OFF -> Adeyemi (4.5m dark) cannot spot player
+  const darkNoFlash = stepMadukaAi(
+    aiBrain,
+    {
+      playerX: 0,
+      playerZ: -3.0,
+      playerCrouching: false,
+      playerHidden: false,
+      flashlightOn: false,
+      hallLit: false,
+      noiseRadius: 0,
+    },
+    'standard',
+    0.1,
+    openRoom,
+    undefined,
+    1.0,
+    adeyemi.lines,
+    lvl8.worldBounds,
+    adeyemi.aiOverride,
+  );
+  assert.equal(darkNoFlash.next.suspicion, 0);
+
+  // At 13m in pitch black with flashlight ON -> Adeyemi (4.5 + 11.0 = 15.5m) spots beam while Maduka (4.2 + 3.2 = 7.4m) does not
+  const darkFlashInput = {
+    playerX: 0,
+    playerZ: 3.0,
+    playerCrouching: false,
+    playerHidden: false,
+    flashlightOn: true,
+    hallLit: false,
+    noiseRadius: 0,
+  };
+  const madukaFlash = stepMadukaAi(
+    aiBrain,
+    darkFlashInput,
+    'standard',
+    0.1,
+    openRoom,
+    undefined,
+    1.0,
+    maduka.lines,
+    lvl8.worldBounds,
+    maduka.aiOverride,
+  );
+  const adeyemiFlash = stepMadukaAi(
+    aiBrain,
+    darkFlashInput,
+    'standard',
+    0.1,
+    openRoom,
+    undefined,
+    1.0,
+    adeyemi.lines,
+    lvl8.worldBounds,
+    adeyemi.aiOverride,
+  );
+  assert.equal(madukaFlash.next.suspicion, 0);
+  assert.ok(adeyemiFlash.next.suspicion > 0, 'Adeyemi should track flashlight beam at 13m in dark');
+
+  // Escort Light-Bot follows & emits noise until paused, reacts to L5 trust flag
+  const s8 = createMissionRuntime(lvl8, 'standard', { l5BotReprogrammed: true });
+  assert.ok(
+    getConfessionalForLevel(lvl8, 'start', 'Tunde', 100, false, { l5BotReprogrammed: true })?.text.includes(
+      'Repair-Bot',
+    ),
+  );
+  const escortStep = stepMissionRuntime(s8, {
+    dt: 0.25,
+    playerX: 2.0,
+    playerZ: 6.5,
+    playerHidden: false,
+    grounded: true,
+    surface: 'concrete_tile',
+    nearestAllyDistance: 5,
+    lecturerState: 'PATROL',
+    lockdownTriggered: true,
+    alertsTriggered: 0,
+    level: lvl8,
+    difficulty: 'standard',
+  });
+  assert.ok((escortStep.helperBotNoiseRadius ?? 0) > 4.0);
+
+  const pauseRes = toggleHelperBotPause(s8);
+  assert.equal(pauseRes.handled, true);
+  assert.equal(s8.helperBotPaused, true);
+  const pausedStep = stepMissionRuntime(s8, {
+    dt: 0.1,
+    playerX: 2.0,
+    playerZ: 6.5,
+    playerHidden: false,
+    grounded: true,
+    surface: 'concrete_tile',
+    nearestAllyDistance: 5,
+    lecturerState: 'PATROL',
+    lockdownTriggered: true,
+    alertsTriggered: 0,
+    level: lvl8,
+    difficulty: 'standard',
+  });
+  assert.equal(pausedStep.helperBotNoiseRadius, 0);
+
+  // Sequential 1 -> 2 -> 3 breakers
+  const wrongFirst = handleBreakerSequenceInteract(s8, 'breaker_seq_2', lvl8);
+  assert.equal(wrongFirst.restored, false);
+  assert.equal(s8.restoredBreakerIds.length, 0);
+
+  const b1 = handleBreakerSequenceInteract(s8, 'breaker_seq_1', lvl8);
+  const b2 = handleBreakerSequenceInteract(s8, 'breaker_seq_2', lvl8);
+  assert.equal(b1.restored, true);
+  assert.equal(b2.restored, true);
+  assert.equal(isExitAllowedByMission(s8, lvl8, true, false, true).allowed, false);
+
+  const b3 = handleBreakerSequenceInteract(s8, 'breaker_panel', lvl8);
+  assert.equal(b3.restored, true);
+  assert.equal(b3.allDone, true);
+  assert.equal(s8.primaryComplete, true);
+  assert.equal(isExitAllowedByMission(s8, lvl8, true, false, true).allowed, true);
+});
+
+test('Stage 3 L9 MIND GAMES verifies Coker near-NPC suspicion override, class expulsion vote flags, paper airplane bonus, and save migration', () => {
+  const lvl9 = getLevelDef(9);
+  assert.equal(lvl9.requiresPowerRestore, true);
+
+  const coker = getLecturerDef('coker');
+  assert.ok(coker.aiOverride);
+  assert.equal(coker.aiOverride.suspicionNearNpcScale, 1.85);
+
+  const cBrain = { ...createMadukaBrain(), x: 0, z: -8.0, yaw: 0 };
+  const baseInput = {
+    playerX: 0,
+    playerZ: 2.0,
+    playerCrouching: false,
+    playerHidden: false,
+    flashlightOn: false,
+    hallLit: true,
+    noiseRadius: 0,
+  };
+  const awayNpc = stepMadukaAi(
+    cBrain,
+    { ...baseInput, nearNpc: false },
+    'standard',
+    0.1,
+    lvl9.colliders,
+    undefined,
+    1.0,
+    coker.lines,
+    lvl9.worldBounds,
+    coker.aiOverride,
+  );
+  const nearNpc = stepMadukaAi(
+    cBrain,
+    { ...baseInput, nearNpc: true },
+    'standard',
+    0.1,
+    lvl9.colliders,
+    undefined,
+    1.0,
+    coker.lines,
+    lvl9.worldBounds,
+    coker.aiOverride,
+  );
+  assert.ok(
+    nearNpc.next.suspicion > awayNpc.next.suspicion * 1.5,
+    'Coker suspicion should ramp faster when player is near NPCs',
+  );
+
+  // Vote ballot box -> Victor expulsion
+  const s9Victor = createMissionRuntime(lvl9, 'standard', { l7Accused: 'amara' });
+  assert.ok(
+    getConfessionalForLevel(lvl9, 'start', 'Tunde', 120, false, { l7Accused: 'amara' })?.text.includes(
+      'Danjuma',
+    ),
+  );
+  const ballotBox = lvl9.interactables.find((i) => i.kind === 'vote_box')!;
+  const openVote = handleMissionInteract(s9Victor, ballotBox, lvl9);
+  assert.equal(openVote.openChoiceModal?.kind, 'l9_vote');
+
+  const resVictor = resolveMissionChoice(s9Victor, 'victor');
+  assert.equal(resVictor.handled, true);
+  assert.equal(s9Victor.victorExpelledInL9, true);
+  assert.equal(s9Victor.pendingTrustFlags.l9Expelled, 'victor');
+  assert.equal(s9Victor.pendingTrustFlags.l9VictorSpared, false);
+  assert.equal(isExitAllowedByMission(s9Victor, lvl9, true, true, true).allowed, true);
+
+  // Defy ballot -> spares Victor + +35 Merit + alert spike + paper airplane bonus
+  const s9Defy = createMissionRuntime(lvl9, 'standard');
+  handleMissionInteract(s9Defy, ballotBox, lvl9);
+  const resDefy = resolveMissionChoice(s9Defy, 'defy_spare');
+  assert.equal(resDefy.meritDelta, 35);
+  assert.ok((resDefy.forceAlertSpike ?? 0) > 0);
+  assert.equal(s9Defy.pendingTrustFlags.l9Expelled, 'none');
+  assert.equal(s9Defy.pendingTrustFlags.l9VictorSpared, true);
+
+  const planeBonus = notifyPaperPlaneDistract(s9Defy, true);
+  assert.equal(planeBonus.awardedBonus, true);
+  assert.equal(planeBonus.meritDelta, 35);
+  assert.equal(s9Defy.bonusStatus, 'complete');
+
+  // Save migration preserves L9 Finale trust flags cleanly
+  const migrated = migrateSavePayload({
+    ...createDefaultSave(),
+    trustFlags: { l9Expelled: 'amara', l9VictorSpared: true },
+  });
+  assert.equal(migrated?.trustFlags.l9Expelled, 'amara');
+  assert.equal(migrated?.trustFlags.l9VictorSpared, true);
+});
+
+test('Stage 3 L10 THE ARCHIVE collects 3 Principal Merit docs, reveals Dr. Musa confession, and tracks 0-beam-hit bonus', () => {
+  const lvl10 = getLevelDef(10);
+  assert.equal(lvl10.requiresPowerRestore, false);
+  assert.equal(lvl10.hazardBeams.length, 3);
+
+  const docs = lvl10.interactables.filter((i) => i.itemId?.startsWith('his_doc_'));
+  assert.equal(docs.length, 3);
+
+  const s10Clean = createMissionRuntime(lvl10, 'standard');
+  for (let i = 0; i < 2; i++) {
+    const r = handleMissionInteract(s10Clean, docs[i], lvl10);
+    assert.equal(r.handled, true);
+    assert.equal(s10Clean.primaryComplete, false);
+  }
+  const r3 = handleMissionInteract(s10Clean, docs[2], lvl10);
+  assert.equal(r3.handled, true);
+  assert.equal(s10Clean.primaryComplete, true);
+  assert.ok(r3.toastText?.includes('DR. MUSA CONFESSES'));
+  assert.ok(r3.lecturerAlertLine?.includes('SANCTUM'));
+  assert.equal(isExitAllowedByMission(s10Clean, lvl10, true, false, true).allowed, true);
+
+  const cleanVictory = computeMissionVictoryMerit(s10Clean, 0, 2);
+  assert.equal(cleanVictory.secondaryBonus, 40);
+
+  // Taking a clocktower beam hit forfeits 0-beam-hit bonus
+  const s10Hit = createMissionRuntime(lvl10, 'standard');
+  notifyBeamHit(s10Hit);
+  assert.equal(s10Hit.beamHitsL10, 1);
+  assert.equal(s10Hit.bonusStatus, 'failed');
+  const hitVictory = computeMissionVictoryMerit(s10Hit, 1, 2);
+  assert.equal(hitVictory.secondaryBonus, 0);
+});
+
+
+
 
 
 

@@ -27,16 +27,36 @@ import { createInitialTutorialState, getTutorialSummary } from './game/tutorial'
 import { TitleScreen } from './components/TitleScreen';
 import { GameHud } from './components/GameHud';
 import { GameModals } from './components/GameModals';
+import {
+  createMissionRuntime,
+  getConfessionalForLevel,
+  getMissionHudSummary,
+} from './game/missions';
 
 function buildInitialHudForLevel(
   levelId: number,
   rank: ProtagonistProfile['rank'] = 'C',
   lecturerId?: LecturerId,
+  difficulty: DifficultyLevel = 'standard',
+  baseMeritPoints = 0,
+  studentName = 'Student',
+  trustFlags: SaveGamePayload['trustFlags'] = {},
 ): GameHudSnapshot {
   const lvl = getLevelDef(levelId);
   const lecturer = getLecturerDef(lecturerId ?? lvl.lecturerId);
   const tutorialSummary =
     lvl.id === 0 ? getTutorialSummary(createInitialTutorialState()) : undefined;
+  const missionState = createMissionRuntime(lvl, difficulty, trustFlags);
+  const missionSummary = getMissionHudSummary(missionState, lvl, false, false, false);
+  const startConfessional = getConfessionalForLevel(
+    lvl,
+    'start',
+    studentName,
+    baseMeritPoints,
+    false,
+    trustFlags,
+  );
+
   return {
     levelId: lvl.id,
     totalLevels: CAMPAIGN_LEVELS.length,
@@ -46,9 +66,22 @@ function buildInitialHudForLevel(
     objectiveText:
       lvl.id === 0
         ? 'Orientation: Follow the checklist, grab the East 30A Fuse & restore West Breaker!'
-        : lvl.startsInLockdown
-          ? `Find the 30A Ceramic Fuse · ${lvl.crazyTwist}`
-          : `Collect your ${lecturer.courseCode} Assignment from ${lecturer.shortName}'s Office (North-East)`,
+        : lvl.breakSeconds
+          ? `Break 2:00: Ask IT students for clues & find the hidden ${lecturer.courseCode} Assignment!`
+          : lvl.startsInLockdown
+            ? `Find the 30A Ceramic Fuse · ${lvl.crazyTwist}`
+            : `Collect your ${lecturer.courseCode} Assignment from ${lecturer.shortName}'s Office (North-East)`,
+    missionLine: missionSummary.hudLine,
+    missionProgress: missionSummary.progressBadge,
+    bonusTitle: lvl.mission?.bonusTitle,
+    bonusStatus: missionState.bonusStatus,
+    meritPoints: baseMeritPoints,
+    meritEarnedRun: 0,
+    raceTimerSeconds: missionSummary.raceSeconds,
+    victorEliminated: false,
+    solitaryWarning: false,
+    paperPlaneHint: lvl.mission?.paperPlaneIntroHint ?? null,
+    confessional: startConfessional,
     stamina: 100,
     battery: 100,
     flashlightOn: true,
@@ -60,6 +93,7 @@ function buildInitialHudForLevel(
     inventory: [],
     powerRestored: false,
     lockdownTriggered: lvl.startsInLockdown,
+    breakSecondsRemaining: lvl.breakSeconds ?? null,
     lecturerId: lecturer.id,
     lecturerName: lecturer.name,
     madukaState: 'PATROL',
@@ -157,7 +191,15 @@ export default function App() {
     return 0;
   });
   const [hud, setHud] = useState<GameHudSnapshot>(() =>
-    buildInitialHudForLevel(selectedLevelId, profile.rank, selectedLecturerId),
+    buildInitialHudForLevel(
+      selectedLevelId,
+      profile.rank,
+      selectedLecturerId,
+      difficulty,
+      savedRun?.meritPoints ?? 0,
+      profile.name,
+      savedRun?.trustFlags ?? {},
+    ),
   );
   const [controlSettings, setControlSettings] = useState<ControlSettings>(() =>
     loadControlSettings(),
@@ -195,6 +237,9 @@ export default function App() {
 
       const completedSet = new Set(prev.completedLevels ?? []);
       const bestTimes = { ...(prev.bestTimesByLevel ?? {}) };
+      const bestMerits = { ...(prev.bestMeritByLevel ?? {}) };
+      let totalMerit = prev.meritPoints ?? 0;
+
       if (victorySnapshot) {
         if (victorySnapshot.levelId >= 1) {
           completedSet.add(victorySnapshot.levelId);
@@ -203,10 +248,16 @@ export default function App() {
         if (existingBest === undefined || victorySnapshot.elapsedSeconds < existingBest) {
           bestTimes[victorySnapshot.levelId] = victorySnapshot.elapsedSeconds;
         }
+        const runMerit = Math.max(0, victorySnapshot.meritEarnedRun ?? 0);
+        totalMerit += runMerit;
+        const prevBestMerit = bestMerits[victorySnapshot.levelId] ?? 0;
+        if (runMerit > prevBestMerit) {
+          bestMerits[victorySnapshot.levelId] = runMerit;
+        }
       }
 
       const nextSave: SaveGamePayload = {
-        version: 1,
+        version: 2,
         savedAt: new Date().toISOString(),
         profile: nextProfile,
         difficulty: nextDiff,
@@ -227,6 +278,12 @@ export default function App() {
         tutorialCompleted: Boolean(
           prev.tutorialCompleted || victorySnapshot?.levelId === 0 || completedSet.size > 0,
         ),
+        meritPoints: totalMerit,
+        bestMeritByLevel: bestMerits,
+        trustFlags: {
+          ...(prev.trustFlags ?? {}),
+          ...(victorySnapshot?.pendingTrustFlags ?? {}),
+        },
       };
       saveGameProgress(nextSave);
       setSavedRun(nextSave);
@@ -255,15 +312,35 @@ export default function App() {
     persistProgress(profile, difficulty, effectiveLecturer);
     setSelectedLevelId(safeLevelId);
     setRunNonce((n) => n + 1);
-    setHud(buildInitialHudForLevel(safeLevelId, profile.rank, effectiveLecturer));
+    setHud(
+      buildInitialHudForLevel(
+        safeLevelId,
+        profile.rank,
+        effectiveLecturer,
+        difficulty,
+        savedRun?.meritPoints ?? 0,
+        profile.name,
+        savedRun?.trustFlags ?? {},
+      ),
+    );
     setPhase('playing');
   }, [profile, difficulty, selectedLecturerId, selectedLevelId, savedRun, persistProgress]);
 
   const handleRestart = useCallback(() => {
     setRunNonce((n) => n + 1);
-    setHud(buildInitialHudForLevel(selectedLevelId, profile.rank, selectedLecturerId));
+    setHud(
+      buildInitialHudForLevel(
+        selectedLevelId,
+        profile.rank,
+        selectedLecturerId,
+        difficulty,
+        savedRun?.meritPoints ?? 0,
+        profile.name,
+        savedRun?.trustFlags ?? {},
+      ),
+    );
     setPhase('playing');
-  }, [selectedLevelId, profile.rank, selectedLecturerId]);
+  }, [selectedLevelId, profile.rank, profile.name, selectedLecturerId, difficulty, savedRun]);
 
   const handleNextLevel = useCallback(() => {
     const completed = savedRun?.completedLevels ?? [];
@@ -274,9 +351,19 @@ export default function App() {
     setSelectedLevelId(nextLvl);
     setSelectedLecturerId(nextLecturer);
     setRunNonce((n) => n + 1);
-    setHud(buildInitialHudForLevel(nextLvl, profile.rank, nextLecturer));
+    setHud(
+      buildInitialHudForLevel(
+        nextLvl,
+        profile.rank,
+        nextLecturer,
+        difficulty,
+        savedRun?.meritPoints ?? 0,
+        profile.name,
+        savedRun?.trustFlags ?? {},
+      ),
+    );
     setPhase('playing');
-  }, [selectedLevelId, savedRun, profile.rank]);
+  }, [selectedLevelId, savedRun, profile.rank, profile.name, difficulty]);
 
   const handlePhaseChange = useCallback(
     (nextPhase: GamePhase, snapshot: GameHudSnapshot) => {
@@ -327,6 +414,8 @@ export default function App() {
         levelId={selectedLevelId}
         lecturerId={selectedLecturerId}
         runNonce={runNonce}
+        baseMeritPoints={savedRun?.meritPoints ?? 0}
+        trustFlags={savedRun?.trustFlags ?? {}}
         controlSettings={controlSettings}
         onHudUpdate={setHud}
         onPhaseChange={handlePhaseChange}
@@ -369,6 +458,11 @@ export default function App() {
           onToggleCrouch={() => engineHandleRef.current?.toggleCrouch()}
           onToggleSprint={() => engineHandleRef.current?.toggleSprint()}
           onToggleFlashlight={() => engineHandleRef.current?.toggleFlashlight()}
+          onDismissConfessional={() => engineHandleRef.current?.dismissConfessional()}
+          onResolveMissionChoice={(optionId) =>
+            engineHandleRef.current?.resolveMissionChoice(optionId)
+          }
+          onDismissMissionChoice={() => engineHandleRef.current?.dismissMissionChoice()}
           onMobileMove={(mx, my) => engineHandleRef.current?.setMobileMove(mx, my)}
           onMobileLook={(dx, dy) => engineHandleRef.current?.applyMobileLook(dx, dy)}
           onMobileSprint={(sprinting) => engineHandleRef.current?.setMobileSprint(sprinting)}
@@ -380,6 +474,7 @@ export default function App() {
       <GameModals
         phase={phase}
         hud={hud}
+        showConfessionals={controlSettings.showConfessionals}
         onResume={() => setPhase('playing')}
         onRestart={handleRestart}
         onNextLevel={handleNextLevel}

@@ -1,4 +1,4 @@
-import { LecturerId } from './types';
+import { LecturerAiOverride, LecturerId } from './types';
 
 export interface LecturerDialogueSet {
   patrol: string[];
@@ -45,6 +45,7 @@ export interface LecturerDef {
   accentColor: string;
   eyeColor: string;
   speedMultiplier: number;
+  aiOverride?: LecturerAiOverride;
   visual: LecturerVisualStyle;
   lines: LecturerDialogueSet;
 }
@@ -61,7 +62,7 @@ export const LECTURERS: LecturerDef[] = [
     description:
       'Eccentric CS-301 mastermind obsessed with punctuality, pop quizzes, and Project Merit.',
     storyHook:
-      'Seventeen minutes late to 8:00 AM algorithms: Maduka locks Lecture Hall A-104 and turns your missing assignment into a live survival algorithm.',
+      'Seventeen minutes late to 8:00 AM algorithms: Maduka gives a tense 2-minute break across the massive Faculty of Information Technology before locking every lab and hunting you down.',
     signatureQuote: 'In my class, even the clock must seek permission to stop.',
     accentColor: '#d99b43',
     eyeColor: '#111111',
@@ -137,6 +138,11 @@ export const LECTURERS: LecturerDef[] = [
     accentColor: '#ef4444',
     eyeColor: '#ff1e2d',
     speedMultiplier: 1.07,
+    aiOverride: {
+      hearingScale: 1.55,
+      fovDeg: 58,
+      sightRangeLit: 12.5,
+    },
     visual: {
       silhouette: 'female',
       jacketColor: 0x351022,
@@ -488,6 +494,10 @@ export const LECTURERS: LecturerDef[] = [
     accentColor: '#c084fc',
     eyeColor: '#e9d5ff',
     speedMultiplier: 1.15,
+    aiOverride: {
+      sightRangeLit: 22.5,
+      suspicionGainRate: 76,
+    },
     visual: {
       silhouette: 'male',
       jacketColor: 0x3b0764,
@@ -558,6 +568,10 @@ export const LECTURERS: LecturerDef[] = [
     accentColor: '#a855f7',
     eyeColor: '#c084fc',
     speedMultiplier: 1.17,
+    aiOverride: {
+      sightRangeDark: 4.5,
+      flashlightSightBonus: 11.0,
+    },
     visual: {
       silhouette: 'female',
       jacketColor: 0x18181b,
@@ -628,6 +642,9 @@ export const LECTURERS: LecturerDef[] = [
     accentColor: '#f43f5e',
     eyeColor: '#fb7185',
     speedMultiplier: 1.19,
+    aiOverride: {
+      suspicionNearNpcScale: 1.85,
+    },
     visual: {
       silhouette: 'male',
       jacketColor: 0x3f0e1c,

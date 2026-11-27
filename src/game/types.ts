@@ -30,13 +30,110 @@ export type ItemId =
   | 'breaker_fuse'
   | 'rear_exit_key'
   | 'merit_dossier'
-  | 'battery_pack';
+  | 'battery_pack'
+  | 'soc_book_durkheim'
+  | 'soc_book_deviance'
+  | 'soc_book_herd'
+  | 'law_shortcut_pass'
+  | 'nut_ing_pepper'
+  | 'nut_ing_stock'
+  | 'nut_ing_rice'
+  | 'nut_ing_spice'
+  | 'eco_ledger_clue_1'
+  | 'eco_ledger_clue_2'
+  | 'eco_ledger_clue_3'
+  | 'his_doc_ledger'
+  | 'his_doc_blueprint'
+  | 'his_doc_memo';
+
+export type MissionType =
+  | 'classic'
+  | 'collect_in_order'
+  | 'timed_race'
+  | 'hack_terminals'
+  | 'escort'
+  | 'find_traitor'
+  | 'vote_choice'
+  | 'find_clues'
+  | 'boss_phases';
+
+export interface LecturerAiOverride {
+  sightRangeLit?: number;
+  sightRangeDark?: number;
+  flashlightSightBonus?: number;
+  fovDeg?: number;
+  hearingScale?: number;
+  suspicionGainRate?: number;
+  suspicionNearNpcScale?: number;
+}
+
+export interface TrustFlags {
+  l4Ally?: 'bako' | 'daniel' | null;
+  l5BotReprogrammed?: boolean;
+  l7Accused?: string | null;
+  l9Expelled?: string | null;
+  l9VictorSpared?: boolean;
+}
+
+export interface ConfessionalPair {
+  start: string;
+  end: string;
+  highMeritEnd?: string;
+}
+
+export interface MissionChoiceOption {
+  id: string;
+  label: string;
+  detail: string;
+}
+
+export interface MissionChoiceModalState {
+  kind: 'l4_ally' | 'l7_confront' | 'l9_vote';
+  title: string;
+  subtitle: string;
+  options: MissionChoiceOption[];
+}
+
+export interface MissionDef {
+  id: string;
+  type: MissionType;
+  title: string;
+  hudTitle: string;
+  bonusTitle: string;
+  replacesPowerRestore?: boolean;
+  orderedItemIds?: ItemId[];
+  riddleHint?: string;
+  raceLimitSeconds?: Record<DifficultyLevel, number>;
+  meritReward: number;
+  bonusMeritReward: number;
+  paperPlaneIntroHint?: string;
+  victorRacePath?: { x: number; z: number }[];
+  // L4 Law Trial: posted no-sprint rule zone
+  objectionZone?: { minX: number; maxX: number; minZ: number; maxZ: number };
+  // L5 Engineering: 3 terminals + malfunctioning Repair-Bot patrol
+  terminalIds?: string[];
+  botPatrolPath?: { x: number; z: number }[];
+  // L6 Nutrition: 4 unordered cooking ingredients + tray sabotage
+  ingredientItemIds?: ItemId[];
+  sabotageInteractableId?: string;
+  // L7 Economics Audit: 3 clues + 3 suspect NPCs
+  clueItemIds?: ItemId[];
+  suspectNpcIds?: NpcId[];
+  // L8 Electronics Circuit Breaker: 3 sequential breakers + light-bot escort
+  breakerSequenceIds?: string[];
+  // L9 Mind Games: Class vote interactable
+  voteInteractableId?: string;
+  // L10 The Archive: 3 Principal Merit documents
+  archiveDocItemIds?: ItemId[];
+}
 
 export interface InventoryItem {
   id: ItemId;
   name: string;
   description: string;
 }
+
+export type AabbBoxKind = 'wall' | 'desk' | 'pillar' | 'door_locked' | 'locker' | 'server_rack';
 
 export interface AabbBox {
   id: string;
@@ -45,12 +142,40 @@ export interface AabbBox {
   minZ: number;
   maxZ: number;
   height: number;
-  kind: 'wall' | 'desk' | 'pillar' | 'door_locked' | 'locker';
+  kind: AabbBoxKind;
+}
+
+export interface WorldBounds {
+  minX: number;
+  maxX: number;
+  minZ: number;
+  maxZ: number;
+}
+
+export interface HiddenSpotDef {
+  id: string;
+  wingName: string;
+  hintText: string;
+  x: number;
+  y: number;
+  z: number;
 }
 
 export interface InteractableDef {
   id: string;
-  kind: 'pickup' | 'breaker' | 'locker' | 'exit_door' | 'office_desk' | 'npc_note';
+  kind:
+    | 'pickup'
+    | 'breaker'
+    | 'locker'
+    | 'exit_door'
+    | 'office_desk'
+    | 'npc_note'
+    | 'plaque'
+    | 'terminal'
+    | 'sabotage_tray'
+    | 'bot_override'
+    | 'confront_desk'
+    | 'vote_box';
   label: string;
   x: number;
   y: number;
@@ -59,7 +184,19 @@ export interface InteractableDef {
   itemId?: ItemId;
 }
 
-export type NpcId = 'daniel' | 'amara' | 'victor' | 'nneka' | 'bako';
+export type NpcId =
+  | 'daniel'
+  | 'amara'
+  | 'victor'
+  | 'nneka'
+  | 'bako'
+  | 'chidi'
+  | 'zainab'
+  | 'femi'
+  | 'kemi'
+  | 'sadiq'
+  | 'ifeoma'
+  | 'ebuka';
 
 export interface CarpetZone {
   minX: number;
@@ -90,8 +227,15 @@ export interface NpcDef {
   yaw: number;
   behavior: 'ally' | 'rival_snitch' | 'guard_helper';
   dialogueLines: string[];
-  rewardType?: 'battery_boost' | 'distract_maduka' | 'power_assist' | 'merit_clue';
+  rewardType?:
+    | 'battery_boost'
+    | 'distract_maduka'
+    | 'power_assist'
+    | 'merit_clue'
+    | 'assignment_clue'
+    | 'speed_sprint_refill';
   rewardText?: string;
+  assignmentClue?: boolean;
   patrolAxis?: 'x' | 'z';
   patrolSpan?: number;
   patrolSpeed?: number;
@@ -127,7 +271,13 @@ export interface LevelDef {
   lecturerId: LecturerId;
   startsInLockdown: boolean;
   requiresPowerRestore: boolean;
+  ambientLit?: boolean;
   madukaSpeedMultiplier: number;
+  breakSeconds?: number;
+  worldBounds?: WorldBounds;
+  hiddenAssignmentSpots?: HiddenSpotDef[];
+  mission?: MissionDef;
+  confessionals?: ConfessionalPair;
   playerSpawn: { x: number; z: number; yaw: number };
   madukaSpawn: { x: number; z: number; yaw: number };
   patrolRoute: LevelWaypoint[];
@@ -155,6 +305,22 @@ export interface GameHudSnapshot {
   crazyTwist: string;
   chapterTitle: string;
   objectiveText: string;
+  missionLine: string;
+  missionProgress?: string;
+  bonusTitle?: string;
+  bonusStatus?: 'active' | 'complete' | 'failed';
+  meritPoints: number;
+  meritEarnedRun: number;
+  raceTimerSeconds: number | null;
+  victorEliminated?: boolean;
+  solitaryWarning?: boolean;
+  objectionFlash?: boolean;
+  repairBotReprogrammed?: boolean;
+  helperBotPaused?: boolean;
+  activeChoiceModal?: MissionChoiceModalState | null;
+  pendingTrustFlags?: Partial<TrustFlags>;
+  paperPlaneHint?: string | null;
+  confessional: { speaker: string; text: string; timing: 'start' | 'end' } | null;
   stamina: number;
   battery: number;
   flashlightOn: boolean;
@@ -166,6 +332,7 @@ export interface GameHudSnapshot {
   inventory: InventoryItem[];
   powerRestored: boolean;
   lockdownTriggered: boolean;
+  breakSecondsRemaining: number | null;
   lecturerId: LecturerId;
   lecturerName: string;
   madukaState: MadukaAiState;
@@ -186,7 +353,7 @@ export interface GameHudSnapshot {
   rolling: boolean;
   grounded: boolean;
   surface: SurfaceMaterial;
-  endingKind: 'freedom_ch1' | 'caught' | null;
+  endingKind: 'freedom_ch1' | 'caught' | 'race_timeout' | null;
   tutorial?: {
     completedCount: number;
     totalCount: number;
@@ -199,7 +366,7 @@ export interface GameHudSnapshot {
 }
 
 export interface SaveGamePayload {
-  version: 1;
+  version: 2;
   savedAt: string;
   profile: ProtagonistProfile;
   difficulty: DifficultyLevel;
@@ -210,5 +377,8 @@ export interface SaveGamePayload {
   completedLevels: number[];
   bestTimesByLevel: Record<number, number>;
   tutorialCompleted?: boolean;
+  meritPoints: number;
+  bestMeritByLevel: Record<number, number>;
+  trustFlags: TrustFlags;
 }
 

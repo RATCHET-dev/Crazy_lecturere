@@ -1,6 +1,12 @@
-import { AabbBox, DifficultyLevel, MadukaAiState } from './types';
+import { AabbBox, DifficultyLevel, LecturerAiOverride, MadukaAiState, WorldBounds } from './types';
 import { LecturerDialogueSet } from './lecturers';
-import { hasLineOfSight, LEVEL_COLLIDERS, MADUKA_SPAWN } from './worldLayout';
+import {
+  WORLD_BOUNDS,
+  hasLineOfSight,
+  LEVEL_COLLIDERS,
+  MADUKA_SPAWN,
+  resolvePlayerCollision,
+} from './worldLayout';
 
 export interface MadukaWaypoint {
   x: number;
@@ -26,6 +32,7 @@ export interface MadukaDifficultyTuning {
   fovDeg: number;
   sightRangeLit: number;
   sightRangeDark: number;
+  flashlightSightBonus: number;
   hearingScale: number;
   suspicionGainRate: number;
 }
@@ -40,6 +47,7 @@ export function getMadukaTuning(difficulty: DifficultyLevel): MadukaDifficultyTu
         fovDeg: 74,
         sightRangeLit: 13.5,
         sightRangeDark: 7.5,
+        flashlightSightBonus: 3.2,
         hearingScale: 0.85,
         suspicionGainRate: 42,
       };
@@ -51,6 +59,7 @@ export function getMadukaTuning(difficulty: DifficultyLevel): MadukaDifficultyTu
         fovDeg: 92,
         sightRangeLit: 17.5,
         sightRangeDark: 10.5,
+        flashlightSightBonus: 3.2,
         hearingScale: 1.25,
         suspicionGainRate: 78,
       };
@@ -63,6 +72,7 @@ export function getMadukaTuning(difficulty: DifficultyLevel): MadukaDifficultyTu
         fovDeg: 82,
         sightRangeLit: 15.5,
         sightRangeDark: 9.0,
+        flashlightSightBonus: 3.2,
         hearingScale: 1.0,
         suspicionGainRate: 58,
       };
@@ -113,6 +123,7 @@ export interface MadukaBrainState {
   lastKnownPlayerX: number | null;
   lastKnownPlayerZ: number | null;
   activeLine: string | null;
+  lastSpokenLine?: string | null;
   lineTimer: number;
   catchCooldown: number;
 }
@@ -125,6 +136,7 @@ export interface PlayerPerceptionInput {
   flashlightOn: boolean;
   hallLit: boolean;
   noiseRadius: number;
+  nearNpc?: boolean;
 }
 
 export function createMadukaBrain(
@@ -143,6 +155,7 @@ export function createMadukaBrain(
     lastKnownPlayerX: null,
     lastKnownPlayerZ: null,
     activeLine: null,
+    lastSpokenLine: null,
     lineTimer: 0,
     catchCooldown: 0,
   };
@@ -155,8 +168,17 @@ function normalizeAngle(rad: number): number {
   return a;
 }
 
-function pickLine(pool: string[], seed: number): string {
-  return pool[Math.abs(Math.floor(seed * 13)) % pool.length];
+export function pickRandomLine(
+  pool: string[],
+  lastLine?: string | null,
+  rng: () => number = Math.random,
+): string {
+  if (pool.length === 0) return '';
+  if (pool.length === 1) return pool[0];
+  const filtered = lastLine ? pool.filter((line) => line !== lastLine) : pool;
+  const candidates = filtered.length > 0 ? filtered : pool;
+  const idx = Math.floor(Math.max(0, Math.min(0.999999, rng())) * candidates.length);
+  return candidates[idx];
 }
 
 function moveTowardPoint(
@@ -212,9 +234,22 @@ export function stepMadukaAi(
     LecturerDialogueSet,
     'patrol' | 'suspicious' | 'investigate' | 'chase' | 'search' | 'returnToPatrol'
   > = MADUKA_LINES,
+  worldBounds: WorldBounds = WORLD_BOUNDS,
+  aiOverride?: LecturerAiOverride,
 ): { next: MadukaBrainState; caughtPlayer: boolean; stateChanged: boolean } {
   const clampedDt = Math.min(Math.max(dt, 0), 0.05);
-  const tuning = getMadukaTuning(difficulty);
+  const baseTuning = getMadukaTuning(difficulty);
+  const tuning: MadukaDifficultyTuning = aiOverride
+    ? {
+        ...baseTuning,
+        fovDeg: aiOverride.fovDeg ?? baseTuning.fovDeg,
+        sightRangeLit: aiOverride.sightRangeLit ?? baseTuning.sightRangeLit,
+        sightRangeDark: aiOverride.sightRangeDark ?? baseTuning.sightRangeDark,
+        flashlightSightBonus: aiOverride.flashlightSightBonus ?? baseTuning.flashlightSightBonus,
+        hearingScale: aiOverride.hearingScale ?? baseTuning.hearingScale,
+        suspicionGainRate: aiOverride.suspicionGainRate ?? baseTuning.suspicionGainRate,
+      }
+    : baseTuning;
   const effectivePatrolSpeed = tuning.patrolSpeed * speedMultiplier;
   const effectiveInvestigateSpeed = tuning.investigateSpeed * speedMultiplier;
   const effectiveChaseSpeed = tuning.chaseSpeed * speedMultiplier;
@@ -227,6 +262,12 @@ export function stepMadukaAi(
   };
   if (next.lineTimer === 0) next.activeLine = null;
 
+  const chooseLine = (pool: string[]) => {
+    const line = pickRandomLine(pool, next.lastSpokenLine ?? next.activeLine);
+    next.activeLine = line;
+    next.lastSpokenLine = line;
+  };
+
   // 1. Evaluate believable perception (NO wall vision, NO hidden-locker vision)
   const dx = player.playerX - next.x;
   const dz = player.playerZ - next.z;
@@ -236,7 +277,7 @@ export function stepMadukaAi(
   const deltaAngleDeg = (Math.abs(normalizeAngle(angleToPlayer - next.yaw)) * 180) / Math.PI;
 
   const baseRange = player.hallLit ? tuning.sightRangeLit : tuning.sightRangeDark;
-  const flashlightBonus = player.flashlightOn ? 3.2 : 0;
+  const flashlightBonus = player.flashlightOn ? tuning.flashlightSightBonus : 0;
   const crouchMultiplier = player.playerCrouching ? 0.78 : 1.0;
   const effectiveSightRange = (baseRange + flashlightBonus) * crouchMultiplier;
 
@@ -254,7 +295,11 @@ export function stepMadukaAi(
   // 2. Perception -> State Transitions
   if (hasLos) {
     const closeness = Math.max(0.25, 1 - distToPlayer / Math.max(1, effectiveSightRange));
-    const gain = tuning.suspicionGainRate * (0.65 + closeness * 1.35) * clampedDt;
+    const nearNpcMult =
+      player.nearNpc && aiOverride?.suspicionNearNpcScale
+        ? aiOverride.suspicionNearNpcScale
+        : 1.0;
+    const gain = tuning.suspicionGainRate * nearNpcMult * (0.65 + closeness * 1.35) * clampedDt;
     next.suspicion = Math.min(100, next.suspicion + gain);
     next.lastKnownPlayerX = player.playerX;
     next.lastKnownPlayerZ = player.playerZ;
@@ -262,7 +307,7 @@ export function stepMadukaAi(
     if (next.suspicion >= 85 || distToPlayer <= 4.0) {
       if (next.aiState !== 'CHASE') {
         next.aiState = 'CHASE';
-        next.activeLine = pickLine(dialogueLines.chase, distToPlayer + next.x);
+        chooseLine(dialogueLines.chase);
         next.lineTimer = 4.0;
       }
       next.targetX = player.playerX;
@@ -273,7 +318,7 @@ export function stepMadukaAi(
       next.stateTimer = 1.4;
       next.targetX = player.playerX;
       next.targetZ = player.playerZ;
-      next.activeLine = pickLine(dialogueLines.suspicious, next.z);
+      chooseLine(dialogueLines.suspicious);
       next.lineTimer = 3.0;
     }
   } else {
@@ -289,7 +334,7 @@ export function stepMadukaAi(
         next.aiState = 'SUSPICIOUS';
         next.stateTimer = 1.0;
         next.suspicion = Math.max(next.suspicion, 38);
-        next.activeLine = pickLine(dialogueLines.suspicious, player.playerX);
+        chooseLine(dialogueLines.suspicious);
         next.lineTimer = 3.0;
       } else if (next.aiState === 'SUSPICIOUS' || next.aiState === 'SEARCH') {
         next.aiState = 'INVESTIGATE';
@@ -320,7 +365,7 @@ export function stepMadukaAi(
           next.waypointIndex = (wpIdx + 1) % patrolRoute.length;
           next.stateTimer = patrolRoute[next.waypointIndex].dwellSeconds;
           if (!next.activeLine && next.waypointIndex % 2 === 0) {
-            next.activeLine = pickLine(dialogueLines.patrol, next.waypointIndex);
+            chooseLine(dialogueLines.patrol);
             next.lineTimer = 3.6;
           }
         }
@@ -339,7 +384,7 @@ export function stepMadukaAi(
         if (next.suspicion >= 35 && next.targetX !== null && next.targetZ !== null) {
           next.aiState = 'INVESTIGATE';
           next.stateTimer = 5.0;
-          next.activeLine = pickLine(dialogueLines.investigate, next.x);
+          chooseLine(dialogueLines.investigate);
           next.lineTimer = 3.2;
         } else {
           next.aiState = 'RETURN_TO_PATROL';
@@ -369,7 +414,7 @@ export function stepMadukaAi(
       if (moved.arrived) {
         next.aiState = 'SEARCH';
         next.stateTimer = 3.5;
-        next.activeLine = pickLine(dialogueLines.search, next.z);
+        chooseLine(dialogueLines.search);
         next.lineTimer = 3.2;
       }
       break;
@@ -394,7 +439,7 @@ export function stepMadukaAi(
         if (moved.arrived || next.stateTimer <= 0) {
           next.aiState = 'SEARCH';
           next.stateTimer = 4.0;
-          next.activeLine = pickLine(dialogueLines.search, next.x + next.z);
+          chooseLine(dialogueLines.search);
           next.lineTimer = 3.4;
         }
       }
@@ -407,7 +452,7 @@ export function stepMadukaAi(
       if (next.stateTimer <= 0) {
         next.aiState = 'RETURN_TO_PATROL';
         next.waypointIndex = findNearestWaypointIndex(next.x, next.z, patrolRoute);
-        next.activeLine = pickLine(dialogueLines.returnToPatrol, next.waypointIndex);
+        chooseLine(dialogueLines.returnToPatrol);
         next.lineTimer = 3.0;
       }
       break;
@@ -427,6 +472,20 @@ export function stepMadukaAi(
         next.targetZ = null;
       }
       break;
+    }
+  }
+
+  // Keep lecturer out of solid walls/server racks/desks in multi-room buildings
+  const slid = resolvePlayerCollision(next.x, next.z, 0.36, colliders, undefined, worldBounds);
+  next.x = slid.x;
+  next.z = slid.z;
+
+  // Also ensure INVESTIGATE never stalls indefinitely against partition walls
+  if (next.aiState === 'INVESTIGATE') {
+    next.stateTimer -= clampedDt;
+    if (next.stateTimer <= 0) {
+      next.aiState = 'SEARCH';
+      next.stateTimer = 3.5;
     }
   }
 

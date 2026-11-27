@@ -6,16 +6,19 @@ import {
   GameHudSnapshot,
   GamePhase,
   HazardBeamDef,
+  HiddenSpotDef,
   InventoryItem,
   ItemId,
   LecturerId,
   LevelDef,
   NpcDef,
   ProtagonistProfile,
+  TrustFlags,
 } from './types';
 import { LecturerDef, getLecturerDef } from './lecturers';
 import {
   ITEM_CATALOG,
+  WORLD_BOUNDS,
   hasLineOfSight,
   resolvePlayerCollision,
 } from './worldLayout';
@@ -64,6 +67,24 @@ import {
   createInitialTutorialState,
   getTutorialSummary,
 } from './tutorial';
+import {
+  MissionRuntimeState,
+  awardRunMerit,
+  buildL4AllyChoiceModal,
+  computeMissionVictoryMerit,
+  createMissionRuntime,
+  getConfessionalForLevel,
+  getMissionHudSummary,
+  handleBreakerSequenceInteract,
+  handleMissionInteract,
+  isExitAllowedByMission,
+  notifyBeamHit,
+  notifyPaperPlaneDistract,
+  reprogramRepairBot,
+  resolveMissionChoice,
+  stepMissionRuntime,
+  toggleHelperBotPause,
+} from './missions';
 
 export interface MobileInputState {
   moveX: number; // -1..1
@@ -82,6 +103,9 @@ export interface GameEngineHandle {
   triggerJump: () => void;
   triggerRoll: () => void;
   toggleSprint: () => void;
+  dismissConfessional: () => void;
+  resolveMissionChoice: (optionId: string) => void;
+  dismissMissionChoice: () => void;
   setMuted: (muted: boolean) => void;
   applyMobileLook: (dx: number, dy: number) => void;
   setMobileMove: (mx: number, my: number) => void;
@@ -95,6 +119,8 @@ interface GameEngineCanvasProps {
   levelId: number;
   lecturerId: LecturerId;
   runNonce: number;
+  baseMeritPoints?: number;
+  trustFlags?: TrustFlags;
   controlSettings?: ControlSettings;
   onHudUpdate: (snapshot: GameHudSnapshot) => void;
   onPhaseChange: (phase: GamePhase, snapshot: GameHudSnapshot) => void;
@@ -972,6 +998,117 @@ function buildLockerMesh(lockerMat: THREE.Material, accentMat: THREE.Material): 
   return g;
 }
 
+function buildRepairBotMesh(): {
+  group: THREE.Group;
+  antenna: THREE.Group;
+  visorMat: THREE.MeshStandardMaterial;
+  beaconMat: THREE.MeshStandardMaterial;
+  ringMat: THREE.MeshBasicMaterial;
+} {
+  // Composite 7-part Repair-Bot pivoted at bottom-center (y = 0)
+  const group = new THREE.Group();
+  const hullMat = new THREE.MeshStandardMaterial({ color: 0x334155, roughness: 0.38, metalness: 0.72 });
+  const trimMat = new THREE.MeshStandardMaterial({ color: 0xf59e0b, roughness: 0.45, metalness: 0.35 });
+  const treadMat = new THREE.MeshStandardMaterial({ color: 0x111827, roughness: 0.85, metalness: 0.1 });
+  const visorMat = new THREE.MeshStandardMaterial({
+    color: 0xef4444,
+    emissive: 0xef4444,
+    emissiveIntensity: 1.9,
+    roughness: 0.2,
+  });
+  const beaconMat = new THREE.MeshStandardMaterial({
+    color: 0xef4444,
+    emissive: 0xef4444,
+    emissiveIntensity: 2.2,
+    roughness: 0.2,
+  });
+  const ringMat = new THREE.MeshBasicMaterial({
+    color: 0xef4444,
+    transparent: true,
+    opacity: 0.55,
+    side: THREE.DoubleSide,
+  });
+
+  // 1. Status Floor Ring
+  const ring = new THREE.Mesh(new THREE.RingGeometry(0.45, 0.56, 24), ringMat);
+  ring.rotation.x = -Math.PI / 2;
+  ring.position.y = 0.02;
+  group.add(ring);
+
+  // 2. Tracked Chassis Base + Dual Wheel Pods
+  const chassis = new THREE.Mesh(new THREE.BoxGeometry(0.54, 0.18, 0.62), hullMat);
+  chassis.position.set(0, 0.16, 0);
+  chassis.castShadow = true;
+  group.add(chassis);
+  for (const side of [-1, 1]) {
+    const tread = new THREE.Mesh(new THREE.CylinderGeometry(0.11, 0.11, 0.64, 12), treadMat);
+    tread.rotation.x = Math.PI / 2;
+    tread.position.set(side * 0.29, 0.11, 0);
+    group.add(tread);
+  }
+
+  // 3. Cylindrical Core Torso + Hazard Collar
+  const torso = new THREE.Mesh(new THREE.CylinderGeometry(0.24, 0.26, 0.46, 14), hullMat);
+  torso.position.set(0, 0.48, 0);
+  torso.castShadow = true;
+  group.add(torso);
+  const collar = new THREE.Mesh(new THREE.CylinderGeometry(0.27, 0.27, 0.08, 14), trimMat);
+  collar.position.set(0, 0.68, 0);
+  group.add(collar);
+
+  // 4. Dual Manipulator Claws
+  for (const side of [-1, 1]) {
+    const arm = new THREE.Mesh(new THREE.BoxGeometry(0.08, 0.08, 0.34), trimMat);
+    arm.position.set(side * 0.29, 0.52, 0.14);
+    group.add(arm);
+  }
+
+  // 5. Scanner Head + Glowing Visor Eye (+Z forward)
+  const head = new THREE.Mesh(new THREE.BoxGeometry(0.38, 0.24, 0.34), hullMat);
+  head.position.set(0, 0.86, 0.02);
+  head.castShadow = true;
+  group.add(head);
+  const visor = new THREE.Mesh(new THREE.BoxGeometry(0.28, 0.085, 0.05), visorMat);
+  visor.position.set(0, 0.87, 0.185);
+  group.add(visor);
+
+  // 6. Rotating Telemetry Antenna + Beacon Tip
+  const antenna = new THREE.Group();
+  antenna.position.set(0, 0.98, -0.02);
+  const mast = new THREE.Mesh(new THREE.CylinderGeometry(0.02, 0.024, 0.28, 8), trimMat);
+  mast.position.set(0, 0.14, 0);
+  antenna.add(mast);
+  const beacon = new THREE.Mesh(new THREE.SphereGeometry(0.055, 10, 10), beaconMat);
+  beacon.position.set(0, 0.3, 0);
+  antenna.add(beacon);
+  group.add(antenna);
+
+  return { group, antenna, visorMat, beaconMat, ringMat };
+}
+
+function buildHelperBotMesh(): {
+  group: THREE.Group;
+  antenna: THREE.Group;
+  visorMat: THREE.MeshStandardMaterial;
+  beaconMat: THREE.MeshStandardMaterial;
+  ringMat: THREE.MeshBasicMaterial;
+  lamp: THREE.PointLight;
+} {
+  const bot = buildRepairBotMesh();
+  bot.group.scale.setScalar(0.74);
+  bot.visorMat.color.setHex(0x38bdf8);
+  bot.visorMat.emissive.setHex(0x38bdf8);
+  bot.beaconMat.color.setHex(0x38bdf8);
+  bot.beaconMat.emissive.setHex(0x38bdf8);
+  bot.ringMat.color.setHex(0x38bdf8);
+
+  const lamp = new THREE.PointLight(0x7dd3fc, 6.2, 11.5, 1.1);
+  lamp.position.set(0, 1.18, 0.15);
+  bot.group.add(lamp);
+
+  return { ...bot, lamp };
+}
+
 function buildNpcMesh(npc: NpcDef): {
   group: THREE.Group;
   bodyPivot: THREE.Group;
@@ -1050,10 +1187,20 @@ function buildNpcMesh(npc: NpcDef): {
   const rHand = new THREE.Mesh(new THREE.SphereGeometry(0.048, 8, 8), skinMat);
   rHand.position.set(0, -0.51, 0);
   rightArm.add(rHand);
-  if (pal.prop === 'book' || pal.prop === 'clipboard' || pal.prop === 'folder') {
+  if (
+    pal.prop === 'book' ||
+    pal.prop === 'clipboard' ||
+    pal.prop === 'folder' ||
+    pal.prop === 'tablet'
+  ) {
     const propMesh = new THREE.Mesh(
       new THREE.BoxGeometry(0.18, 0.04, 0.24),
-      new THREE.MeshStandardMaterial({ color: pal.accentColor, roughness: 0.5 }),
+      new THREE.MeshStandardMaterial({
+        color: pal.accentColor,
+        emissive: pal.prop === 'tablet' ? pal.accentColor : 0x000000,
+        emissiveIntensity: pal.prop === 'tablet' ? 0.55 : 0,
+        roughness: 0.45,
+      }),
     );
     propMesh.position.set(0, -0.49, 0.13);
     rightArm.add(propMesh);
@@ -1067,6 +1214,10 @@ function buildNpcMesh(npc: NpcDef): {
     rightArm.add(torch);
   }
   bodyPivot.add(rightArm);
+
+  const neck = new THREE.Mesh(new THREE.CylinderGeometry(0.055, 0.064, 0.12, 8), skinMat);
+  neck.position.set(0, 1.435, 0);
+  bodyPivot.add(neck);
 
   const head = new THREE.Mesh(new THREE.BoxGeometry(0.21, 0.23, 0.2), skinMat);
   head.position.set(0, 1.59, 0);
@@ -1114,6 +1265,8 @@ export function GameEngineCanvas({
   levelId,
   lecturerId,
   runNonce,
+  baseMeritPoints = 0,
+  trustFlags = {},
   controlSettings = DEFAULT_CONTROL_SETTINGS,
   onHudUpdate,
   onPhaseChange,
@@ -1126,6 +1279,9 @@ export function GameEngineCanvas({
   const profileRef = useRef<ProtagonistProfile>(profile);
   const levelIdRef = useRef<number>(levelId);
   const lecturerIdRef = useRef<LecturerId>(lecturerId);
+  const runNonceRef = useRef<number>(runNonce);
+  const baseMeritPointsRef = useRef<number>(baseMeritPoints);
+  const trustFlagsRef = useRef<TrustFlags>(trustFlags);
   const controlSettingsRef = useRef<ControlSettings>(controlSettings);
   const onHudUpdateRef = useRef(onHudUpdate);
   const onPhaseChangeRef = useRef(onPhaseChange);
@@ -1135,6 +1291,9 @@ export function GameEngineCanvas({
   profileRef.current = profile;
   levelIdRef.current = levelId;
   lecturerIdRef.current = lecturerId;
+  runNonceRef.current = runNonce;
+  baseMeritPointsRef.current = baseMeritPoints;
+  trustFlagsRef.current = trustFlags;
   controlSettingsRef.current = controlSettings;
   onHudUpdateRef.current = onHudUpdate;
   onPhaseChangeRef.current = onPhaseChange;
@@ -1179,7 +1338,7 @@ export function GameEngineCanvas({
     scene.background = new THREE.Color(0x0d1118);
     scene.fog = new THREE.FogExp2(0x0d1118, 0.028);
 
-    const camera = new THREE.PerspectiveCamera(64, width / height, 0.1, 80);
+    const camera = new THREE.PerspectiveCamera(64, width / height, 0.1, 115);
     const renderer = new THREE.WebGLRenderer({
       antialias: !isSoftwareGl,
       powerPreference: 'high-performance',
@@ -1202,16 +1361,16 @@ export function GameEngineCanvas({
     scene.add(hemiLight);
 
     const moonDir = new THREE.DirectionalLight(0xb8d0f2, 0.9);
-    moonDir.position.set(-14, 15, 6);
+    moonDir.position.set(-14, 18, 8);
     if (!isSoftwareGl) {
       moonDir.castShadow = true;
       moonDir.shadow.mapSize.set(1024, 1024);
       moonDir.shadow.camera.near = 1;
-      moonDir.shadow.camera.far = 40;
-      moonDir.shadow.camera.left = -14;
-      moonDir.shadow.camera.right = 14;
-      moonDir.shadow.camera.top = 14;
-      moonDir.shadow.camera.bottom = -14;
+      moonDir.shadow.camera.far = 65;
+      moonDir.shadow.camera.left = -22;
+      moonDir.shadow.camera.right = 22;
+      moonDir.shadow.camera.top = 22;
+      moonDir.shadow.camera.bottom = -22;
       moonDir.shadow.bias = -0.0005;
     }
     scene.add(moonDir);
@@ -1303,11 +1462,48 @@ export function GameEngineCanvas({
       emissive: 0xef4444,
       emissiveIntensity: 1.6,
     });
+    const sharedLevelMats = new Set<THREE.Material>([
+      floorMat,
+      wallMat,
+      woodMat,
+      steelMat,
+      lockerMat,
+      brassMat,
+      exitSignMat,
+      breakerLedMat,
+    ]);
+
+    const disposeLevelChild = (root: THREE.Object3D) => {
+      root.traverse((obj) => {
+        const mesh = obj as THREE.Mesh;
+        if (mesh.geometry) {
+          mesh.geometry.dispose();
+        }
+        const rawMat = mesh.material;
+        if (rawMat) {
+          const mats = Array.isArray(rawMat) ? rawMat : [rawMat];
+          for (const mat of mats) {
+            if (sharedLevelMats.has(mat)) continue;
+            const stdMat = mat as THREE.MeshStandardMaterial;
+            if (stdMat.map && stdMat.map !== floorTex) {
+              stdMat.map.dispose();
+            }
+            mat.dispose();
+          }
+        }
+      });
+    };
 
     let activeLevel: LevelDef = getLevelDef(levelIdRef.current);
     let rearDoorMesh: THREE.Mesh | null = null;
     let activeChalkTex: THREE.CanvasTexture | null = null;
     const pickupMeshes = new Map<string, THREE.Object3D>();
+    const terminalScreenMats = new Map<string, THREE.MeshStandardMaterial>();
+    const breakerLedMats = new Map<string, THREE.MeshStandardMaterial>();
+    let repairBotVisual: ReturnType<typeof buildRepairBotMesh> | null = null;
+    let helperBotVisual: ReturnType<typeof buildHelperBotMesh> | null = null;
+    let objectionSpotlightMesh: THREE.Mesh | null = null;
+    let objectionPointLight: THREE.PointLight | null = null;
 
     interface NpcRuntimeActor {
       def: NpcDef;
@@ -1330,13 +1526,27 @@ export function GameEngineCanvas({
     }
     let hazardBeamActors: HazardBeamRuntime[] = [];
 
+    let activeHiddenSpot: HiddenSpotDef | null = activeLevel.hiddenAssignmentSpots?.length
+      ? activeLevel.hiddenAssignmentSpots[runNonceRef.current % activeLevel.hiddenAssignmentSpots.length]
+      : null;
+
     const rebuildLevelScene = (lvl: LevelDef) => {
       activeLevel = lvl;
+      activeHiddenSpot = lvl.hiddenAssignmentSpots?.length
+        ? lvl.hiddenAssignmentSpots[runNonceRef.current % lvl.hiddenAssignmentSpots.length]
+        : null;
       while (levelGroup.children.length > 0) {
         const child = levelGroup.children[0];
         levelGroup.remove(child);
+        disposeLevelChild(child);
       }
       pickupMeshes.clear();
+      terminalScreenMats.clear();
+      breakerLedMats.clear();
+      repairBotVisual = null;
+      helperBotVisual = null;
+      objectionSpotlightMesh = null;
+      objectionPointLight = null;
       npcActors = [];
       hazardBeamActors = [];
       rearDoorMesh = null;
@@ -1344,6 +1554,21 @@ export function GameEngineCanvas({
         activeChalkTex.dispose();
         activeChalkTex = null;
       }
+
+      // Scale room floor, ceiling, tile repeat & perimeter lighting cleanly to lvl.worldBounds
+      const bounds = lvl.worldBounds ?? WORLD_BOUNDS;
+      const roomW = bounds.maxX - bounds.minX + 1.5;
+      const roomD = bounds.maxZ - bounds.minZ + 1.5;
+      const centerX = (bounds.minX + bounds.maxX) / 2;
+      const centerZ = (bounds.minZ + bounds.maxZ) / 2;
+      floor.scale.set(roomW / 24.5, 1, roomD / 26);
+      floor.position.set(centerX, -0.1, centerZ);
+      ceiling.scale.set(roomW / 24.5, 1, roomD / 26);
+      ceiling.position.set(centerX, 4.9, centerZ);
+      floorTex.repeat.set(
+        Math.max(10, Math.round(roomW / 2.2)),
+        Math.max(10, Math.round(roomD / 2.2)),
+      );
 
       // Apply Level Theme
       scene.background = new THREE.Color(lvl.theme.fogColor);
@@ -1353,6 +1578,35 @@ export function GameEngineCanvas({
       woodMat.color.setHex(lvl.theme.deskColor);
       hallLampA.color.setHex(lvl.theme.lampColor);
       hallLampB.color.setHex(lvl.theme.lampColor);
+      hallLampA.position.set(centerX, 4.2, centerZ - roomD * 0.22);
+      hallLampB.position.set(centerX, 4.2, centerZ + roomD * 0.22);
+
+      // Extra interior lighting for sprawling multi-wing buildings (e.g. 40x44m Faculty of IT)
+      if (roomW > 28 || roomD > 30) {
+        const wingLights: Array<[number, number, number]> = [
+          [-12.5, 4.2, -15.0], // NW Server Vault
+          [12.5, 4.2, -15.0],  // NE Prof. Maduka Office & SE Studio
+          [-13.0, 4.2, 3.5],   // W Cybersecurity Lab
+          [13.0, 4.2, 3.5],    // E Network Ops Lab
+          [0, 4.2, 14.5],      // South Faculty Concourse
+        ];
+        for (const [lx, ly, lz] of wingLights) {
+          const wl = new THREE.PointLight(lvl.theme.lampColor, 7.2, 24, 1.0);
+          wl.position.set(lx, ly, lz);
+          levelGroup.add(wl);
+        }
+      }
+
+      const serverRackMat = new THREE.MeshStandardMaterial({
+        color: 0x151e29,
+        roughness: 0.42,
+        metalness: 0.58,
+      });
+      const serverLedMat = new THREE.MeshStandardMaterial({
+        color: 0x22d3ee,
+        emissive: 0x10b981,
+        emissiveIntensity: 1.5,
+      });
 
       // Build Architecture from lvl.colliders (1:1 match with collision)
       for (const box of lvl.colliders) {
@@ -1362,7 +1616,12 @@ export function GameEngineCanvas({
         const cz = (box.minZ + box.maxZ) / 2;
 
         if (box.kind === 'desk') {
-          if (box.id.includes('lectern') || box.id === 'office_desk' || box.id.includes('plinth') || box.id.includes('counter')) {
+          if (
+            box.id.includes('lectern') ||
+            box.id === 'office_desk' ||
+            box.id.includes('plinth') ||
+            box.id.includes('counter')
+          ) {
             const m = new THREE.Mesh(new THREE.BoxGeometry(w, box.height, d), woodMat);
             m.position.set(cx, box.height / 2, cz);
             m.castShadow = true;
@@ -1373,6 +1632,27 @@ export function GameEngineCanvas({
             desk.position.set(cx, 0, cz);
             levelGroup.add(desk);
           }
+        } else if (box.kind === 'server_rack') {
+          const rack = new THREE.Group();
+          rack.position.set(cx, 0, cz);
+          const cab = new THREE.Mesh(new THREE.BoxGeometry(w, box.height, d), serverRackMat);
+          cab.position.set(0, box.height / 2, 0);
+          cab.castShadow = true;
+          cab.receiveShadow = true;
+          rack.add(cab);
+          const ledStripL = new THREE.Mesh(
+            new THREE.BoxGeometry(0.05, box.height * 0.72, d * 0.8),
+            serverLedMat,
+          );
+          ledStripL.position.set(-w / 2 - 0.01, box.height * 0.52, 0);
+          rack.add(ledStripL);
+          const ledStripR = new THREE.Mesh(
+            new THREE.BoxGeometry(0.05, box.height * 0.72, d * 0.8),
+            serverLedMat,
+          );
+          ledStripR.position.set(w / 2 + 0.01, box.height * 0.52, 0);
+          rack.add(ledStripR);
+          levelGroup.add(rack);
         } else if (box.kind === 'locker') {
           const locker = buildLockerMesh(lockerMat, brassMat);
           if (cx > 0) locker.rotation.y = Math.PI;
@@ -1430,35 +1710,197 @@ export function GameEngineCanvas({
         roughness: 0.85,
       });
       const chalkboard = new THREE.Mesh(
-        new THREE.BoxGeometry(6.8, 2.2, 0.1),
+        new THREE.BoxGeometry(roomW > 28 ? 8.2 : 6.8, 2.2, 0.1),
         chalkboardMat,
       );
-      chalkboard.position.set(-1.5, 2.45, -12.02);
+      chalkboard.position.set(roomW > 28 ? 0 : -1.5, 2.45, bounds.minZ + 0.08);
       levelGroup.add(chalkboard);
 
       // Exit Sign above South Door
-      const exitSign = new THREE.Mesh(new THREE.BoxGeometry(1.1, 0.28, 0.15), exitSignMat);
-      exitSign.position.set(0, 3.35, 11.98);
+      const exitDef = lvl.interactables.find((i) => i.kind === 'exit_door');
+      const exitZ = (exitDef?.z ?? 11.7) + 0.45;
+      const exitSign = new THREE.Mesh(new THREE.BoxGeometry(1.4, 0.3, 0.16), exitSignMat);
+      exitSign.position.set(exitDef?.x ?? 0, 3.35, exitZ);
       levelGroup.add(exitSign);
+      exitLight.position.set(exitDef?.x ?? 0, 3.3, exitZ - 0.55);
 
-      // Auxiliary Breaker Box positioned cleanly at level's breaker interactable
-      const breakerDef = lvl.interactables.find((i) => i.kind === 'breaker');
-      if (breakerDef) {
+      // Auxiliary Breaker Boxes (supports 1 standard breaker or L8 sequential 3-breaker grid)
+      for (const breakerDef of lvl.interactables) {
+        if (breakerDef.kind !== 'breaker') continue;
+        const xSign = breakerDef.x > 0 ? -1 : 1;
         const breakerGroup = new THREE.Group();
-        breakerGroup.position.set(breakerDef.x - 0.05, 1.45, breakerDef.z);
+        breakerGroup.position.set(breakerDef.x + xSign * 0.05, 1.45, breakerDef.z);
         const breakerBox = new THREE.Mesh(new THREE.BoxGeometry(0.28, 0.85, 0.65), steelMat);
         breakerGroup.add(breakerBox);
-        const breakerLed = new THREE.Mesh(new THREE.SphereGeometry(0.06, 10, 10), breakerLedMat);
-        breakerLed.position.set(0.16, 0.24, 0.16);
+        const bLedMat = new THREE.MeshStandardMaterial({
+          color: 0xef4444,
+          emissive: 0xef4444,
+          emissiveIntensity: 1.6,
+        });
+        const breakerLed = new THREE.Mesh(new THREE.SphereGeometry(0.06, 10, 10), bLedMat);
+        breakerLed.position.set(xSign * 0.16, 0.24, 0.16);
         breakerGroup.add(breakerLed);
+        breakerLedMats.set(breakerDef.id, bLedMat);
         levelGroup.add(breakerGroup);
       }
 
-      // Pickup Visual Meshes
+      // Pre-build reusable Courtroom Spotlight Cone for L4 Objection rule
+      if (lvl.mission?.objectionZone) {
+        objectionSpotlightMesh = new THREE.Mesh(
+          new THREE.CylinderGeometry(0.25, 1.45, 4.6, 18, 1, true),
+          new THREE.MeshBasicMaterial({
+            color: 0x93c5fd,
+            transparent: true,
+            opacity: 0.28,
+            side: THREE.DoubleSide,
+            depthWrite: false,
+          }),
+        );
+        objectionSpotlightMesh.position.set(0, 2.3, 0);
+        objectionSpotlightMesh.visible = false;
+        levelGroup.add(objectionSpotlightMesh);
+
+        objectionPointLight = new THREE.PointLight(0x93c5fd, 0, 9, 1.2);
+        objectionPointLight.position.set(0, 3.2, 0);
+        levelGroup.add(objectionPointLight);
+      }
+
+      // Pre-build composite Repair-Bot for L5 Engineering Lab
+      if (lvl.id === 5 && lvl.mission?.botPatrolPath?.length) {
+        repairBotVisual = buildRepairBotMesh();
+        const bStart = lvl.mission.botPatrolPath[0];
+        repairBotVisual.group.position.set(bStart.x, 0, bStart.z);
+        levelGroup.add(repairBotVisual.group);
+      }
+
+      // Pre-build escort Helper Light-Bot for L8 Blackout Maze
+      if (lvl.mission?.type === 'escort') {
+        helperBotVisual = buildHelperBotMesh();
+        helperBotVisual.group.position.set(
+          lvl.playerSpawn.x - 1.4,
+          0,
+          Math.min(10.8, lvl.playerSpawn.z + 1.0),
+        );
+        levelGroup.add(helperBotVisual.group);
+      }
+
+      // Pickup & Mission Visual Meshes
       for (const item of lvl.interactables) {
-        if (item.kind === 'pickup' || item.kind === 'office_desk' || item.kind === 'npc_note') {
+        if (item.kind === 'plaque') {
+          const pg = new THREE.Group();
+          pg.position.set(item.x, item.y, item.z);
+          const stand = new THREE.Mesh(
+            new THREE.BoxGeometry(0.14, 0.9, 0.14),
+            new THREE.MeshStandardMaterial({ color: 0x334155, roughness: 0.5, metalness: 0.5 }),
+          );
+          stand.position.set(0, -0.45, 0);
+          pg.add(stand);
+          const board = new THREE.Mesh(
+            new THREE.BoxGeometry(0.58, 0.36, 0.08),
+            new THREE.MeshStandardMaterial({
+              color: 0xd99b43,
+              emissive: 0xd99b43,
+              emissiveIntensity: 0.45,
+              roughness: 0.35,
+              metalness: 0.65,
+            }),
+          );
+          pg.add(board);
+          levelGroup.add(pg);
+        } else if (item.kind === 'terminal') {
+          const tg = new THREE.Group();
+          tg.position.set(item.x, 0, item.z);
+          const base = new THREE.Mesh(
+            new THREE.BoxGeometry(0.52, item.y, 0.44),
+            new THREE.MeshStandardMaterial({ color: 0x1e293b, roughness: 0.45, metalness: 0.6 }),
+          );
+          base.position.set(0, item.y / 2, 0);
+          tg.add(base);
+          const screenMat = new THREE.MeshStandardMaterial({
+            color: 0x38bdf8,
+            emissive: 0x38bdf8,
+            emissiveIntensity: 1.4,
+            roughness: 0.25,
+          });
+          const screen = new THREE.Mesh(new THREE.BoxGeometry(0.46, 0.32, 0.06), screenMat);
+          screen.position.set(0, item.y + 0.18, 0.06);
+          screen.rotation.x = -0.28;
+          tg.add(screen);
+          terminalScreenMats.set(item.id, screenMat);
+          levelGroup.add(tg);
+        } else if (item.kind === 'sabotage_tray') {
+          const trayGroup = new THREE.Group();
+          trayGroup.position.set(item.x, item.y, item.z);
+          const platter = new THREE.Mesh(
+            new THREE.BoxGeometry(0.54, 0.04, 0.38),
+            new THREE.MeshStandardMaterial({ color: 0xe2e8f0, metalness: 0.85, roughness: 0.22 }),
+          );
+          trayGroup.add(platter);
+          const bowl = new THREE.Mesh(
+            new THREE.CylinderGeometry(0.14, 0.09, 0.12, 12),
+            new THREE.MeshStandardMaterial({
+              color: 0xf97316,
+              emissive: 0xf97316,
+              emissiveIntensity: 0.5,
+              roughness: 0.35,
+            }),
+          );
+          bowl.position.set(0, 0.07, 0);
+          trayGroup.add(bowl);
+          levelGroup.add(trayGroup);
+          pickupMeshes.set(item.id, trayGroup);
+        } else if (item.kind === 'confront_desk') {
+          const podium = new THREE.Group();
+          podium.position.set(item.x, 0, item.z);
+          const stand = new THREE.Mesh(
+            new THREE.BoxGeometry(0.75, 0.9, 0.52),
+            new THREE.MeshStandardMaterial({ color: 0x4c1d95, roughness: 0.55, metalness: 0.2 }),
+          );
+          stand.position.set(0, 0.45, 0);
+          podium.add(stand);
+          const crest = new THREE.Mesh(
+            new THREE.BoxGeometry(0.55, 0.08, 0.36),
+            new THREE.MeshStandardMaterial({
+              color: 0xfbbf24,
+              emissive: 0xf59e0b,
+              emissiveIntensity: 0.75,
+              roughness: 0.3,
+              metalness: 0.7,
+            }),
+          );
+          crest.position.set(0, 0.95, 0);
+          podium.add(crest);
+          levelGroup.add(podium);
+        } else if (item.kind === 'vote_box') {
+          const votePodium = new THREE.Group();
+          votePodium.position.set(item.x, 0, item.z);
+          const stand = new THREE.Mesh(
+            new THREE.BoxGeometry(0.72, 0.9, 0.52),
+            new THREE.MeshStandardMaterial({ color: 0x7f1d1d, roughness: 0.52, metalness: 0.22 }),
+          );
+          stand.position.set(0, 0.45, 0);
+          votePodium.add(stand);
+          const ballotTop = new THREE.Mesh(
+            new THREE.BoxGeometry(0.56, 0.1, 0.38),
+            new THREE.MeshStandardMaterial({
+              color: 0xfef08a,
+              emissive: 0xf59e0b,
+              emissiveIntensity: 0.85,
+              roughness: 0.3,
+              metalness: 0.65,
+            }),
+          );
+          ballotTop.position.set(0, 0.96, 0);
+          votePodium.add(ballotTop);
+          levelGroup.add(votePodium);
+        } else if (item.kind === 'pickup' || item.kind === 'office_desk' || item.kind === 'npc_note') {
           const g = new THREE.Group();
-          g.position.set(item.x, item.y, item.z);
+          const useHidden = item.id === 'pickup_assignment' && activeHiddenSpot !== null;
+          g.position.set(
+            useHidden ? activeHiddenSpot!.x : item.x,
+            useHidden ? activeHiddenSpot!.y : item.y,
+            useHidden ? activeHiddenSpot!.z : item.z,
+          );
           const color =
             item.itemId === 'rear_exit_key'
               ? 0xf59e0b
@@ -1468,20 +1910,44 @@ export function GameEngineCanvas({
                   ? 0xfef3c7
                   : item.itemId === 'merit_dossier'
                     ? 0xc084fc
-                    : 0x34d399;
+                    : item.itemId === 'soc_book_durkheim'
+                      ? 0x38bdf8
+                      : item.itemId === 'soc_book_deviance'
+                        ? 0xfb7185
+                        : item.itemId === 'soc_book_herd'
+                          ? 0xa78bfa
+                          : item.itemId?.startsWith('nut_ing_')
+                            ? 0xfb923c
+                            : item.itemId?.startsWith('eco_ledger_clue_')
+                              ? 0xfbbf24
+                              : item.itemId?.startsWith('his_doc_')
+                                ? 0xfde047
+                                : 0x34d399;
 
+          const isSocBook = item.itemId?.startsWith('soc_book_') ?? false;
+          const isIngredient = item.itemId?.startsWith('nut_ing_') ?? false;
+          const isArchiveDoc = item.itemId?.startsWith('his_doc_') ?? false;
           const mesh = new THREE.Mesh(
             item.itemId === 'rear_exit_key'
               ? new THREE.TorusGeometry(0.14, 0.04, 10, 18)
-              : new THREE.BoxGeometry(0.32, 0.1, 0.4),
+              : isIngredient
+                ? new THREE.CylinderGeometry(0.16, 0.14, 0.16, 12)
+                : isSocBook
+                  ? new THREE.BoxGeometry(0.28, 0.12, 0.38)
+                  : isArchiveDoc
+                    ? new THREE.BoxGeometry(0.36, 0.08, 0.44)
+                    : new THREE.BoxGeometry(0.32, 0.1, 0.4),
             new THREE.MeshStandardMaterial({
               color,
               emissive: color,
-              emissiveIntensity: 0.65,
+              emissiveIntensity: isArchiveDoc ? 0.85 : 0.65,
               roughness: 0.35,
               metalness: 0.4,
             }),
           );
+          if (isSocBook) {
+            mesh.rotation.x = 0.25;
+          }
           g.add(mesh);
           levelGroup.add(g);
           pickupMeshes.set(item.id, g);
@@ -1643,6 +2109,7 @@ export function GameEngineCanvas({
     };
 
     let lockdownTriggered = activeLevel.startsInLockdown;
+    let breakSecondsRemaining: number | null = activeLevel.breakSeconds ?? null;
     let powerRestored = false;
     let collectedIds = new Set<string>();
     let inventory: InventoryItem[] = [];
@@ -1660,6 +2127,23 @@ export function GameEngineCanvas({
     let npcLineText: string | null = null;
     let npcLineTimer = 0;
     let tutorialState: TutorialProgressState = createInitialTutorialState();
+    let missionState: MissionRuntimeState = createMissionRuntime(
+      activeLevel,
+      difficultyRef.current,
+      trustFlagsRef.current,
+      runNonceRef.current,
+    );
+    let activeConfessional: { speaker: string; text: string; timing: 'start' | 'end' } | null =
+      getConfessionalForLevel(
+        activeLevel,
+        'start',
+        profileRef.current.name,
+        baseMeritPointsRef.current,
+        false,
+        trustFlagsRef.current,
+      );
+    let confessionalTimer = activeConfessional ? 7.0 : 0;
+    let solitaryWarningActive = false;
 
     // Input Tracking (Edge vs Held)
     const keysHeld = new Set<string>();
@@ -1679,6 +2163,10 @@ export function GameEngineCanvas({
     let touchTotalDist = 0;
 
     const getInventoryHas = (id: ItemId) => inventory.some((i) => i.id === id);
+    const levelRequiresAssignment = () =>
+      activeLevel.interactables.some((i) => i.itemId === 'assignment_note');
+    const hasAssignmentObjectiveMet = () =>
+      !levelRequiresAssignment() || getInventoryHas('assignment_note');
 
     const computeObjectiveText = (): string => {
       const activeLecturer = getLecturerDef(lecturerIdRef.current);
@@ -1694,7 +2182,16 @@ export function GameEngineCanvas({
         }
         return 'Orientation Complete: Unlock the South Exit Door to start Level 1!';
       }
-      if (!lockdownTriggered) {
+      if (!hasAssignmentObjectiveMet()) {
+        if (activeLevel.breakSeconds) {
+          if (breakSecondsRemaining !== null && breakSecondsRemaining > 0) {
+            const secs = Math.ceil(breakSecondsRemaining);
+            const mm = Math.floor(secs / 60);
+            const ss = String(secs % 60).padStart(2, '0');
+            return `Break ${mm}:${ss}: Ask IT students for clues & find the hidden ${activeLecturer.courseCode} Assignment!`;
+          }
+          return `BREAK OVER · RUN! Find the hidden ${activeLecturer.courseCode} Assignment & avoid ${activeLecturer.shortName}!`;
+        }
         return `Collect your ${activeLecturer.courseCode} Assignment from ${activeLecturer.shortName}'s Office (North-East)`;
       }
       if (!powerRestored && !getInventoryHas('breaker_fuse')) {
@@ -1717,6 +2214,17 @@ export function GameEngineCanvas({
       const activeLecturer = getLecturerDef(lecturerIdRef.current);
       const tutorialSummary =
         activeLevel.id === 0 ? getTutorialSummary(tutorialState) : undefined;
+      const missionSummary = getMissionHudSummary(
+        missionState,
+        activeLevel,
+        hasAssignmentObjectiveMet(),
+        powerRestored,
+        getInventoryHas('rear_exit_key'),
+      );
+      const paperPlaneHint =
+        missionState.paperPlaneHintTimer > 0 && missionState.mission?.paperPlaneIntroHint
+          ? missionState.mission.paperPlaneIntroHint
+          : null;
       return {
         levelId: activeLevel.id,
         totalLevels: CAMPAIGN_LEVELS.length,
@@ -1724,6 +2232,22 @@ export function GameEngineCanvas({
         crazyTwist: activeLevel.crazyTwist,
         chapterTitle: `${activeLevel.shortCode} · ${activeLevel.title}`,
         objectiveText: computeObjectiveText(),
+        missionLine: missionSummary.hudLine,
+        missionProgress: missionSummary.progressBadge,
+        bonusTitle: missionState.mission?.bonusTitle,
+        bonusStatus: missionState.bonusStatus,
+        meritPoints: baseMeritPointsRef.current + missionState.meritEarnedThisRun,
+        meritEarnedRun: missionState.meritEarnedThisRun,
+        raceTimerSeconds: missionSummary.raceSeconds,
+        victorEliminated: missionState.victorEliminated,
+        solitaryWarning: solitaryWarningActive,
+        objectionFlash: missionState.objectionFlashTimer > 0,
+        repairBotReprogrammed: missionState.botReprogrammed,
+        helperBotPaused: missionState.helperBotPaused,
+        activeChoiceModal: missionState.activeChoiceModal,
+        pendingTrustFlags: missionState.pendingTrustFlags,
+        paperPlaneHint,
+        confessional: controlSettingsRef.current.showConfessionals ? activeConfessional : null,
         stamina: Math.round(stamina),
         battery: Math.round(battery),
         flashlightOn,
@@ -1735,6 +2259,8 @@ export function GameEngineCanvas({
         inventory: [...inventory],
         powerRestored,
         lockdownTriggered,
+        breakSecondsRemaining:
+          breakSecondsRemaining !== null ? Math.ceil(breakSecondsRemaining) : null,
         lecturerId: activeLecturer.id,
         lecturerName: activeLecturer.name,
         madukaState: madukaBrain.aiState,
@@ -1839,6 +2365,12 @@ export function GameEngineCanvas({
       paperPlaneMesh.visible = false;
 
       lockdownTriggered = targetLevel.startsInLockdown;
+      breakSecondsRemaining = targetLevel.breakSeconds ?? null;
+      activeHiddenSpot = targetLevel.hiddenAssignmentSpots?.length
+        ? targetLevel.hiddenAssignmentSpots[
+            runNonceRef.current % targetLevel.hiddenAssignmentSpots.length
+          ]
+        : null;
       powerRestored = false;
       collectedIds = new Set<string>();
       inventory = [];
@@ -1853,7 +2385,49 @@ export function GameEngineCanvas({
       npcLineText = null;
       npcLineTimer = 0;
       tutorialState = createInitialTutorialState();
+      missionState = createMissionRuntime(
+        targetLevel,
+        difficultyRef.current,
+        trustFlagsRef.current,
+        runNonceRef.current,
+      );
+      activeConfessional = getConfessionalForLevel(
+        targetLevel,
+        'start',
+        profileRef.current.name,
+        baseMeritPointsRef.current,
+        false,
+        trustFlagsRef.current,
+      );
+      confessionalTimer = activeConfessional ? 7.0 : 0;
+      solitaryWarningActive = false;
       keysHeld.clear();
+
+      if (repairBotVisual && targetLevel.mission?.botPatrolPath?.length) {
+        const bStart = targetLevel.mission.botPatrolPath[0];
+        repairBotVisual.group.position.set(bStart.x, 0, bStart.z);
+        repairBotVisual.visorMat.color.setHex(0xef4444);
+        repairBotVisual.visorMat.emissive.setHex(0xef4444);
+        repairBotVisual.beaconMat.color.setHex(0xef4444);
+        repairBotVisual.beaconMat.emissive.setHex(0xef4444);
+        repairBotVisual.ringMat.color.setHex(0xef4444);
+      }
+      if (helperBotVisual) {
+        helperBotVisual.group.position.set(missionState.helperBotX, 0, missionState.helperBotZ);
+        helperBotVisual.group.rotation.y = missionState.helperBotYaw;
+        helperBotVisual.visorMat.color.setHex(0x38bdf8);
+        helperBotVisual.visorMat.emissive.setHex(0x38bdf8);
+        helperBotVisual.beaconMat.color.setHex(0x38bdf8);
+        helperBotVisual.beaconMat.emissive.setHex(0x38bdf8);
+        helperBotVisual.ringMat.color.setHex(0x38bdf8);
+        helperBotVisual.lamp.intensity = 6.2;
+      }
+      if (objectionSpotlightMesh) objectionSpotlightMesh.visible = false;
+      if (objectionPointLight) objectionPointLight.intensity = 0;
+      for (const [, smat] of terminalScreenMats) {
+        smat.color.setHex(0x38bdf8);
+        smat.emissive.setHex(0x38bdf8);
+      }
 
       for (const npcActor of npcActors) {
         npcActor.x = npcActor.def.x;
@@ -1863,12 +2437,16 @@ export function GameEngineCanvas({
         npcActor.rewarded = false;
         npcActor.distractTimer = 0;
         npcActor.snitchCooldown = 0;
+        npcActor.visual.group.visible = true;
         npcActor.visual.group.position.set(npcActor.x, 0, npcActor.z);
         npcActor.visual.group.rotation.y = npcActor.yaw;
       }
 
-      for (const [, mesh] of pickupMeshes) {
+      for (const [id, mesh] of pickupMeshes) {
         mesh.visible = true;
+        if (id === 'pickup_assignment' && activeHiddenSpot) {
+          mesh.position.set(activeHiddenSpot.x, activeHiddenSpot.y, activeHiddenSpot.z);
+        }
       }
       const isDimLockdown = targetLevel.startsInLockdown && targetLevel.id !== 0;
       hemiLight.intensity = targetLevel.theme.hemiIntensity * (isDimLockdown ? 0.72 : 1.0);
@@ -1879,6 +2457,10 @@ export function GameEngineCanvas({
       exitLight.color.setHex(0xef4444);
       breakerLedMat.color.setHex(0xef4444);
       breakerLedMat.emissive.setHex(0xef4444);
+      for (const [, bLedMat] of breakerLedMats) {
+        bLedMat.color.setHex(0xef4444);
+        bLedMat.emissive.setHex(0xef4444);
+      }
       if (rearDoorMesh) {
         rearDoorMesh.position.x = 0;
       }
@@ -1896,52 +2478,114 @@ export function GameEngineCanvas({
       let bestDist = Infinity;
       let best: { prompt: string; id: string } | null = null;
 
+      // L5: Prioritize Repair-Bot reprogram prompt if player gets close enough
+      if (activeLevel.id === 5 && !missionState.botReprogrammed) {
+        const dBot = Math.hypot(missionState.botX - playerX, missionState.botZ - playerZ);
+        if (dBot <= 3.1) {
+          return {
+            id: 'repair_bot_unit',
+            prompt: '[E] Reprogram Repair-Bot (Bonus Ally)',
+          };
+        }
+      }
+
       // Check friendly/helper NPCs first within 2.8m (always takes priority over locked door notices)
       for (const npcActor of npcActors) {
         if (npcActor.def.behavior === 'rival_snitch') continue;
         const d = Math.hypot(npcActor.x - playerX, npcActor.z - playerZ);
         if (d <= 2.8 && d < bestDist) {
           bestDist = d;
+          const allyChooseTag =
+            activeLevel.id === 4 &&
+            !missionState.l4AllyChosen &&
+            (npcActor.def.id === 'bako' || npcActor.def.id === 'daniel')
+              ? `Choose Trial Ally: ${npcActor.def.name}`
+              : `Talk to ${npcActor.def.name} (${npcActor.def.role})`;
           best = {
             id: `npc_${npcActor.def.id}`,
-            prompt: `[E] Talk to ${npcActor.def.name} (${npcActor.def.role})`,
+            prompt: `[E] ${allyChooseTag}`,
           };
         }
       }
 
       if (best) return best;
 
+      // L8: Allow pausing/resuming the escort Light-Bot when no nearer world interactable/NPC overrides it
+      if (activeLevel.mission?.type === 'escort') {
+        const dHelperBot = Math.hypot(missionState.helperBotX - playerX, missionState.helperBotZ - playerZ);
+        if (dHelperBot <= 2.4) {
+          bestDist = dHelperBot;
+          best = {
+            id: 'helper_bot_unit',
+            prompt: missionState.helperBotPaused
+              ? '[E] Resume Helper Light-Bot'
+              : '[E] Pause Helper Light-Bot (Quiet)',
+          };
+        }
+      }
+
       for (const item of activeLevel.interactables) {
         if (collectedIds.has(item.id)) continue;
-        const d = Math.hypot(item.x - playerX, item.z - playerZ);
+        const ix =
+          item.id === 'pickup_assignment' && activeHiddenSpot ? activeHiddenSpot.x : item.x;
+        const iz =
+          item.id === 'pickup_assignment' && activeHiddenSpot ? activeHiddenSpot.z : item.z;
+        const d = Math.hypot(ix - playerX, iz - playerZ);
+        const exitGate = isExitAllowedByMission(
+          missionState,
+          activeLevel,
+          hasAssignmentObjectiveMet(),
+          powerRestored,
+          getInventoryHas('rear_exit_key'),
+        );
         const effectiveRadius =
-          item.kind === 'exit_door' && (!lockdownTriggered || !powerRestored || !getInventoryHas('rear_exit_key'))
+          item.kind === 'exit_door' && !exitGate.allowed
             ? Math.min(item.radius, 1.85)
             : item.radius;
         if (d <= effectiveRadius && d < bestDist) {
           if (item.kind === 'breaker') {
-            if (powerRestored) continue;
-            bestDist = d;
-            best = {
-              id: item.id,
-              prompt: getInventoryHas('breaker_fuse')
-                ? '[E] Insert Fuse & Restore Power'
-                : 'Electrical Breaker (Needs 30A Ceramic Fuse)',
-            };
+            if (missionState.mission?.type === 'escort' && missionState.mission.breakerSequenceIds) {
+              if (missionState.restoredBreakerIds.includes(item.id)) continue;
+              const expectedId =
+                missionState.mission.breakerSequenceIds[missionState.restoredBreakerIds.length];
+              bestDist = d;
+              best = {
+                id: item.id,
+                prompt:
+                  expectedId === item.id
+                    ? `[E] ${item.label}`
+                    : `Locked — Restore Breaker #${missionState.restoredBreakerIds.length + 1} First`,
+              };
+            } else {
+              if (powerRestored) continue;
+              bestDist = d;
+              best = {
+                id: item.id,
+                prompt: getInventoryHas('breaker_fuse')
+                  ? '[E] Insert Fuse & Restore Power'
+                  : 'Electrical Breaker (Needs 30A Ceramic Fuse)',
+              };
+            }
           } else if (item.kind === 'exit_door') {
             bestDist = d;
-            if (!lockdownTriggered) {
-              best = { id: item.id, prompt: 'Exit Locked — Collect Assignment First' };
-            } else if (!powerRestored) {
-              best = { id: item.id, prompt: 'Electronic Lock Unpowered — Restore Breaker' };
-            } else if (!getInventoryHas('rear_exit_key')) {
-              best = { id: item.id, prompt: 'Locked — Needs Exit Key' };
+            if (!exitGate.allowed) {
+              best = {
+                id: item.id,
+                prompt: exitGate.blockedPrompt ?? 'Locked — Needs Exit Key',
+              };
             } else {
               best = { id: item.id, prompt: `[E] Unlock ${item.label}` };
             }
           } else if (item.kind === 'locker') {
             bestDist = d;
             best = { id: item.id, prompt: `[E] Hide in ${item.label}` };
+          } else if (item.kind === 'terminal') {
+            bestDist = d;
+            const hacked = missionState.hackedTerminalIds.includes(item.id);
+            best = {
+              id: item.id,
+              prompt: hacked ? 'Terminal Firewall Bypassed' : `[E] ${item.label}`,
+            };
           } else {
             bestDist = d;
             best = { id: item.id, prompt: `[E] ${item.label}` };
@@ -1953,6 +2597,7 @@ export function GameEngineCanvas({
 
     const handleInteract = () => {
       if (phaseRef.current !== 'playing') return;
+      if (missionState.activeChoiceModal) return;
 
       if (hiddenInLockerId) {
         hiddenInLockerId = null;
@@ -1967,42 +2612,165 @@ export function GameEngineCanvas({
       const nearest = findNearestInteractable();
       if (!nearest) return;
 
-      // Handle NPC conversation & helpful buffs
+      // L5 Reprogram Moving Repair-Bot directly
+      if (nearest.id === 'repair_bot_unit') {
+        const res = reprogramRepairBot(missionState);
+        if (res.handled) {
+          if (repairBotVisual) {
+            repairBotVisual.visorMat.color.setHex(0x22c55e);
+            repairBotVisual.visorMat.emissive.setHex(0x22c55e);
+            repairBotVisual.beaconMat.color.setHex(0x22c55e);
+            repairBotVisual.beaconMat.emissive.setHex(0x22c55e);
+            repairBotVisual.ringMat.color.setHex(0x22c55e);
+          }
+          npcLineSpeaker = res.toastSpeaker ?? 'REPAIR-BOT';
+          npcLineText = res.toastText ?? 'Repair-Bot switched to Ally mode!';
+          npcLineTimer = 5.4;
+          audio.playVictoryChime();
+          onHudUpdateRef.current(buildHudSnapshot(null, null));
+        }
+        return;
+      }
+
+      // L8 Pause / Resume Escort Helper Light-Bot
+      if (nearest.id === 'helper_bot_unit') {
+        const res = toggleHelperBotPause(missionState);
+        if (res.handled) {
+          if (helperBotVisual) {
+            const hex = missionState.helperBotPaused ? 0xf59e0b : 0x38bdf8;
+            helperBotVisual.visorMat.color.setHex(hex);
+            helperBotVisual.visorMat.emissive.setHex(hex);
+            helperBotVisual.beaconMat.color.setHex(hex);
+            helperBotVisual.beaconMat.emissive.setHex(hex);
+            helperBotVisual.ringMat.color.setHex(hex);
+            helperBotVisual.lamp.intensity = missionState.helperBotPaused ? 1.4 : 6.2;
+          }
+          npcLineSpeaker = res.toastSpeaker ?? 'HELPER BOT';
+          npcLineText = res.toastText ?? 'Helper Bot toggled!';
+          npcLineTimer = 4.6;
+          audio.playClick();
+          onHudUpdateRef.current(buildHudSnapshot(nearest.prompt, nearest.id));
+        }
+        return;
+      }
+
+      // Handle NPC conversation, L4 Trial Ally Choice, Trust Flag reactions & buffs
       if (nearest.id.startsWith('npc_')) {
         const npcId = nearest.id.replace('npc_', '');
         const npcActor = npcActors.find((n) => n.def.id === npcId);
         if (npcActor) {
+          if (
+            activeLevel.id === 4 &&
+            !missionState.l4AllyChosen &&
+            (npcActor.def.id === 'bako' || npcActor.def.id === 'daniel')
+          ) {
+            npcTalkedIds.add(npcActor.def.id);
+            missionState.activeChoiceModal = buildL4AllyChoiceModal();
+            document.exitPointerLock?.();
+            audio.playClick();
+            onHudUpdateRef.current(buildHudSnapshot(null, null));
+            return;
+          }
+
           npcTalkedIds.add(npcActor.def.id);
           tutorialState.talkedAlly = true;
-          const line =
+          awardRunMerit(missionState, `ally_${npcActor.def.id}`, 10);
+
+          // Respect L4 snubbed ally distrust in L4
+          if (
+            activeLevel.id === 4 &&
+            missionState.l4AllyChosen &&
+            missionState.l4AllyChosen !== npcActor.def.id
+          ) {
+            npcLineSpeaker = `${npcActor.def.name} · Distrustful`;
+            npcLineText =
+              npcActor.def.id === 'bako'
+                ? 'You sided with Daniel’s sketchy shortcut over campus security? Do not expect intercom favors from me!'
+                : 'Chose Bako’s loud walkie-talkie over my bypass? Good luck crossing the wing yourself!';
+            npcLineTimer = 5.0;
+            audio.playClick();
+            onHudUpdateRef.current(buildHudSnapshot(nearest.prompt, nearest.id));
+            return;
+          }
+
+          let line =
             npcActor.def.dialogueLines[npcActor.talkIndex % npcActor.def.dialogueLines.length];
           npcActor.talkIndex += 1;
+
+          // React in L5 & L6 to L4 trust flag
+          if (activeLevel.id === 5 && npcActor.def.id === 'daniel') {
+            if (trustFlagsRef.current.l4Ally === 'daniel') {
+              awardRunMerit(missionState, 'l4_daniel_synergy', 10);
+              line =
+                'My LAW-215 partner! Watch me overload Babatunde’s North buzzer (+10 Merit Ally Bonus)!';
+            } else if (trustFlagsRef.current.l4Ally === 'bako') {
+              line =
+                'Still hanging with Mr. Bako after Sector B? Tch—I’ll still ping the North terminal once.';
+            }
+          } else if (activeLevel.id === 6 && npcActor.def.id === 'bako') {
+            if (trustFlagsRef.current.l4Ally === 'bako') {
+              awardRunMerit(missionState, 'l4_bako_synergy', 10);
+              line =
+                'My Sector B partner! Grab this full security cell and vault right over Mama Grace’s tables (+10 Merit)!';
+            } else if (trustFlagsRef.current.l4Ally === 'daniel') {
+              line =
+                'Daniel’s favorite rebel shows up hungry! Here’s a spare battery—watch Mama Grace’s ladle!';
+            }
+          }
+
           npcLineSpeaker = `${npcActor.def.name} · ${npcActor.def.role}`;
           npcLineText = line;
-          npcLineTimer = 4.6;
+          npcLineTimer = 5.4;
           audio.playPickup();
 
           if (!npcActor.rewarded && npcActor.def.rewardType) {
-            npcActor.rewarded = true;
             if (npcActor.def.rewardType === 'battery_boost') {
+              npcActor.rewarded = true;
               battery = Math.min(100, battery + 38);
+              if (npcActor.def.rewardText && activeLevel.id !== 5 && activeLevel.id !== 6) {
+                npcLineText = npcActor.def.rewardText;
+              }
+            } else if (npcActor.def.rewardType === 'speed_sprint_refill') {
+              npcActor.rewarded = true;
+              stamina = 100;
+              sprintExhausted = false;
               if (npcActor.def.rewardText) npcLineText = npcActor.def.rewardText;
+            } else if (npcActor.def.rewardType === 'assignment_clue') {
+              npcActor.rewarded = true;
+              if (activeHiddenSpot) {
+                npcLineText = `Clue: The CS-301 Assignment is ${activeHiddenSpot.hintText}`;
+              }
             } else if (npcActor.def.rewardType === 'distract_maduka' && activeLevel.id !== 0) {
-              const decoyX = playerX > 0 ? -8.2 : 8.2;
-              const decoyZ = -6.0;
-              madukaBrain = {
-                ...madukaBrain,
-                aiState: 'INVESTIGATE',
-                targetX: decoyX,
-                targetZ: decoyZ,
-                suspicion: Math.max(madukaBrain.suspicion, 55),
-                stateTimer: 5.5,
-                activeLine: 'WHO MADE THAT RACKET?! WAIT RIGHT THERE!',
-                lineTimer: 3.5,
-              };
-              if (npcActor.def.rewardText) npcLineText = npcActor.def.rewardText;
+              if (activeLevel.breakSeconds && !lockdownTriggered) {
+                npcLineText =
+                  'Hold on—wait until the 2:00 break ends so I can lure Maduka away when he chases!';
+              } else {
+                npcActor.rewarded = true;
+                const decoyX = playerX > 0 ? -9.5 : 9.5;
+                const decoyZ = playerZ > 0 ? -10.5 : 6.0;
+                madukaBrain = {
+                  ...madukaBrain,
+                  aiState: 'INVESTIGATE',
+                  targetX: decoyX,
+                  targetZ: decoyZ,
+                  suspicion: Math.max(madukaBrain.suspicion, 55),
+                  stateTimer: 5.5,
+                  activeLine: 'WHO MADE THAT RACKET?! WAIT RIGHT THERE!',
+                  lineTimer: 3.5,
+                };
+                if (npcActor.def.rewardText) npcLineText = npcActor.def.rewardText;
+              }
             }
           }
+
+          if (
+            npcActor.def.assignmentClue &&
+            activeHiddenSpot &&
+            npcActor.def.rewardType !== 'assignment_clue'
+          ) {
+            npcLineText = `${npcLineText} (Tip: CS-301 Assignment is ${activeHiddenSpot.hintText})`;
+          }
+
           onHudUpdateRef.current(buildHudSnapshot(nearest.prompt, nearest.id));
         }
         return;
@@ -2027,6 +2795,53 @@ export function GameEngineCanvas({
       }
 
       if (def.kind === 'breaker') {
+        if (missionState.mission?.type === 'escort') {
+          const seqRes = handleBreakerSequenceInteract(missionState, def.id, activeLevel);
+          if (seqRes.handled) {
+            if (seqRes.restored) {
+              const ledMat = breakerLedMats.get(def.id);
+              if (ledMat) {
+                ledMat.color.setHex(0x22c55e);
+                ledMat.emissive.setHex(0x22c55e);
+              }
+              const frac = seqRes.sequenceNumber / Math.max(1, seqRes.totalBreakers);
+              hemiLight.intensity = activeLevel.theme.hemiIntensity + frac * 0.55;
+              hallLampA.intensity = 2.8 + frac * 4.2;
+              hallLampB.intensity = 2.6 + frac * 3.8;
+              if (seqRes.allDone) {
+                powerRestored = true;
+                exitSignMat.color.setHex(0x22c55e);
+                exitSignMat.emissive.setHex(0x22c55e);
+                exitLight.color.setHex(0x22c55e);
+                audio.playLockdownBell();
+                audio.playVictoryChime();
+              } else {
+                audio.playPickup();
+              }
+              if (seqRes.lecturerLine && lockdownTriggered) {
+                const xOff = def.x > 0 ? -1.5 : 1.5;
+                madukaBrain = {
+                  ...madukaBrain,
+                  aiState: 'INVESTIGATE',
+                  targetX: def.x + xOff,
+                  targetZ: def.z,
+                  suspicion: Math.max(madukaBrain.suspicion, 68),
+                  stateTimer: 5.0,
+                  activeLine: seqRes.lecturerLine,
+                  lineTimer: 3.8,
+                };
+              }
+            } else {
+              audio.playClick();
+            }
+            npcLineSpeaker = seqRes.toastSpeaker;
+            npcLineText = seqRes.toastText;
+            npcLineTimer = 5.2;
+            onHudUpdateRef.current(buildHudSnapshot(null, null));
+            return;
+          }
+        }
+
         if (!getInventoryHas('breaker_fuse') || powerRestored) {
           audio.playClick();
           return;
@@ -2039,11 +2854,16 @@ export function GameEngineCanvas({
         hallLampB.intensity = 6.2;
         breakerLedMat.color.setHex(0x22c55e);
         breakerLedMat.emissive.setHex(0x22c55e);
+        const bLedMat = breakerLedMats.get(def.id);
+        if (bLedMat) {
+          bLedMat.color.setHex(0x22c55e);
+          bLedMat.emissive.setHex(0x22c55e);
+        }
         exitSignMat.color.setHex(0x22c55e);
         exitSignMat.emissive.setHex(0x22c55e);
         exitLight.color.setHex(0x22c55e);
         audio.playLockdownBell();
-        if (activeLevel.id !== 0) {
+        if (activeLevel.id !== 0 && lockdownTriggered) {
           madukaBrain = {
             ...madukaBrain,
             aiState: 'INVESTIGATE',
@@ -2053,6 +2873,12 @@ export function GameEngineCanvas({
             stateTimer: 5.0,
             activeLine: 'WHO TOUCHED THE AUXILIARY BREAKER?!',
             lineTimer: 3.5,
+          };
+        } else if (activeLevel.id !== 0) {
+          madukaBrain = {
+            ...madukaBrain,
+            activeLine: 'Power restored! Grab the South Gate Key and finish your escape before break ends!',
+            lineTimer: 4.0,
           };
         } else {
           madukaBrain = {
@@ -2066,14 +2892,99 @@ export function GameEngineCanvas({
       }
 
       if (def.kind === 'exit_door') {
-        if (lockdownTriggered && powerRestored && getInventoryHas('rear_exit_key')) {
+        const exitGate = isExitAllowedByMission(
+          missionState,
+          activeLevel,
+          hasAssignmentObjectiveMet(),
+          powerRestored,
+          getInventoryHas('rear_exit_key'),
+        );
+        if (exitGate.allowed) {
           if (rearDoorMesh) rearDoorMesh.position.x = 2.1;
+          const victoryMerit = computeMissionVictoryMerit(
+            missionState,
+            alertsTriggered,
+            npcTalkedIds.size,
+          );
+          activeConfessional = getConfessionalForLevel(
+            activeLevel,
+            'end',
+            profileRef.current.name,
+            baseMeritPointsRef.current + missionState.meritEarnedThisRun,
+            victoryMerit.victorEliminated,
+            { ...trustFlagsRef.current, ...missionState.pendingTrustFlags },
+          );
+          confessionalTimer = 0;
           audio.playVictoryChime();
           document.exitPointerLock?.();
           onPhaseChangeRef.current('victory', buildHudSnapshot(null, null, 'freedom_ch1'));
         } else {
           audio.playClick();
         }
+        return;
+      }
+
+      // Mission-specific interactables (Shelf Plaque, Ordered Books, Terminals, Ingredients, Tray, Audit Clues, Confront Desk)
+      const missionInteract = handleMissionInteract(missionState, def, activeLevel);
+      if (missionInteract.handled) {
+        if (missionInteract.openChoiceModal) {
+          document.exitPointerLock?.();
+          audio.playClick();
+          onHudUpdateRef.current(buildHudSnapshot(null, null));
+          return;
+        }
+        if (missionInteract.terminalHackedId) {
+          const smat = terminalScreenMats.get(missionInteract.terminalHackedId);
+          if (smat) {
+            smat.color.setHex(0x22c55e);
+            smat.emissive.setHex(0x22c55e);
+          }
+        }
+        if (missionInteract.hideInteractableId) {
+          collectedIds.add(missionInteract.hideInteractableId);
+          const mesh = pickupMeshes.get(missionInteract.hideInteractableId);
+          if (mesh) mesh.visible = false;
+          if (def.itemId && !getInventoryHas(def.itemId)) {
+            inventory = [...inventory, ITEM_CATALOG[def.itemId]];
+          }
+        }
+        if (missionInteract.unhideInteractableIds) {
+          for (const id of missionInteract.unhideInteractableIds) {
+            collectedIds.delete(id);
+            const mesh = pickupMeshes.get(id);
+            if (mesh) mesh.visible = true;
+          }
+        }
+        if (missionInteract.removeItemIds && missionInteract.removeItemIds.length > 0) {
+          const rm = new Set(missionInteract.removeItemIds);
+          inventory = inventory.filter((it) => !rm.has(it.id));
+        }
+        if (missionInteract.toastText) {
+          npcLineSpeaker = missionInteract.toastSpeaker ?? `${activeLevel.shortCode} MISSION`;
+          npcLineText = missionInteract.toastText;
+          npcLineTimer = 5.6;
+        }
+        if (missionInteract.resetOrder) {
+          alertsTriggered += 1;
+          audio.playAlertStinger();
+          if (lockdownTriggered) {
+            madukaBrain = {
+              ...madukaBrain,
+              aiState: 'INVESTIGATE',
+              targetX: playerX,
+              targetZ: playerZ,
+              suspicion: Math.max(madukaBrain.suspicion, 78),
+              stateTimer: 5.5,
+              activeLine:
+                missionInteract.lecturerAlertLine ??
+                'OUT OF ORDER?! Disrupting the syllabus order triggers immediate scrutiny!',
+              lineTimer: 4.0,
+            };
+          }
+        } else {
+          audio.playPickup();
+        }
+        onHudUpdateRef.current(buildHudSnapshot(null, null));
         return;
       }
 
@@ -2087,26 +2998,47 @@ export function GameEngineCanvas({
           battery = Math.min(100, battery + 45);
           audio.playPickup();
         } else {
-          if (def.itemId === 'breaker_fuse') tutorialState.collectedFuse = true;
+          if (def.itemId === 'breaker_fuse') {
+            tutorialState.collectedFuse = true;
+            if (activeLevel.id === 8) {
+              awardRunMerit(missionState, 'l8_surge_fuse', 15);
+            }
+          }
           if (def.itemId === 'rear_exit_key') tutorialState.collectedKey = true;
+          if (def.itemId === 'merit_dossier') {
+            awardRunMerit(missionState, 'merit_dossier', 15);
+          }
+          if (def.itemId === 'assignment_note') {
+            awardRunMerit(missionState, 'assignment_found', 10);
+          }
           inventory = [...inventory, ITEM_CATALOG[def.itemId]];
           audio.playPickup();
         }
 
         if (def.id === 'pickup_assignment' && !lockdownTriggered) {
-          lockdownTriggered = true;
-          determinedTimer = 2.5;
-          hemiLight.intensity = 0.85;
-          hallLampA.intensity = 3.0;
-          hallLampB.intensity = 2.6;
-          audio.playLockdownBell();
-          const activeLecturer = getLecturerDef(lecturerIdRef.current);
-          madukaBrain = {
-            ...madukaBrain,
-            aiState: 'PATROL',
-            activeLine: activeLecturer.lines.lockdown,
-            lineTimer: 4.5,
-          };
+          if (activeLevel.breakSeconds && breakSecondsRemaining !== null && breakSecondsRemaining > 0) {
+            determinedTimer = 2.5;
+            madukaBrain = {
+              ...madukaBrain,
+              activeLine:
+                'You found the hidden CS-301 Assignment! Grab the 30A Fuse, Gate Key & escape before your break hits 0:00!',
+              lineTimer: 4.8,
+            };
+          } else {
+            lockdownTriggered = true;
+            determinedTimer = 2.5;
+            hemiLight.intensity = 0.85;
+            hallLampA.intensity = 3.0;
+            hallLampB.intensity = 2.6;
+            audio.playLockdownBell();
+            const activeLecturer = getLecturerDef(lecturerIdRef.current);
+            madukaBrain = {
+              ...madukaBrain,
+              aiState: 'PATROL',
+              activeLine: activeLecturer.lines.lockdown,
+              lineTimer: 4.5,
+            };
+          }
         } else {
           determinedTimer = 1.6;
           if (def.id === 'pickup_merit_memo') {
@@ -2164,7 +3096,14 @@ export function GameEngineCanvas({
           stamina = Math.max(0, stamina - 16);
           const dashX = playerX - Math.sin(playerYaw) * 1.4;
           const dashZ = playerZ - Math.cos(playerYaw) * 1.4;
-          const res = resolvePlayerCollision(dashX, dashZ, 0.42, activeLevel.colliders);
+          const res = resolvePlayerCollision(
+            dashX,
+            dashZ,
+            0.42,
+            activeLevel.colliders,
+            undefined,
+            activeLevel.worldBounds ?? WORLD_BOUNDS,
+          );
           playerX = res.x;
           playerZ = res.z;
         }
@@ -2258,6 +3197,66 @@ export function GameEngineCanvas({
           const near = findNearestInteractable();
           onHudUpdateRef.current(buildHudSnapshot(near?.prompt ?? null, near?.id ?? null));
         }
+      },
+      dismissConfessional: () => {
+        activeConfessional = null;
+        confessionalTimer = 0;
+        const near = findNearestInteractable();
+        onHudUpdateRef.current(buildHudSnapshot(near?.prompt ?? null, near?.id ?? null));
+      },
+      resolveMissionChoice: (optionId: string) => {
+        const res = resolveMissionChoice(missionState, optionId);
+        if (!res.handled) return;
+        if (res.grantItems) {
+          for (const itemId of res.grantItems) {
+            if (!getInventoryHas(itemId)) {
+              inventory = [...inventory, ITEM_CATALOG[itemId]];
+            }
+          }
+        }
+        if (res.batteryBoost) {
+          battery = Math.min(100, battery + res.batteryBoost);
+        }
+        if (res.distractLecturerTo) {
+          madukaBrain = {
+            ...madukaBrain,
+            aiState: 'INVESTIGATE',
+            targetX: res.distractLecturerTo.x,
+            targetZ: res.distractLecturerTo.z,
+            suspicion: Math.max(madukaBrain.suspicion, 60),
+            stateTimer: 5.8,
+            activeLine: res.lecturerLine ?? madukaBrain.activeLine,
+            lineTimer: res.lecturerLine ? 3.8 : madukaBrain.lineTimer,
+          };
+        }
+        if (res.forceAlertSpike) {
+          alertsTriggered += 1;
+          audio.playAlertStinger();
+          madukaBrain = {
+            ...madukaBrain,
+            aiState: 'INVESTIGATE',
+            targetX: playerX,
+            targetZ: playerZ,
+            suspicion: Math.min(100, madukaBrain.suspicion + res.forceAlertSpike),
+            stateTimer: 6.0,
+            activeLine: res.lecturerLine ?? madukaBrain.activeLine,
+            lineTimer: res.lecturerLine ? 4.0 : madukaBrain.lineTimer,
+          };
+        } else {
+          audio.playPickup();
+        }
+        if (res.toastText) {
+          npcLineSpeaker = res.toastSpeaker ?? `${activeLevel.shortCode} CHOICE`;
+          npcLineText = res.toastText;
+          npcLineTimer = 5.8;
+        }
+        const near = findNearestInteractable();
+        onHudUpdateRef.current(buildHudSnapshot(near?.prompt ?? null, near?.id ?? null));
+      },
+      dismissMissionChoice: () => {
+        missionState.activeChoiceModal = null;
+        const near = findNearestInteractable();
+        onHudUpdateRef.current(buildHudSnapshot(near?.prompt ?? null, near?.id ?? null));
       },
       setMuted: (muted) => {
         audio.setMuted(muted);
@@ -2604,7 +3603,12 @@ export function GameEngineCanvas({
       }
 
       if (paperPlaneState.active) {
-        const planeStep = stepPaperAirplane(paperPlaneState, dt, activeLevel.colliders);
+        const planeStep = stepPaperAirplane(
+          paperPlaneState,
+          dt,
+          activeLevel.colliders,
+          activeLevel.worldBounds ?? WORLD_BOUNDS,
+        );
         paperPlaneState = planeStep.next;
         paperPlaneMesh.visible = paperPlaneState.active;
         paperPlaneMesh.position.set(paperPlaneState.x, paperPlaneState.y, paperPlaneState.z);
@@ -2612,12 +3616,21 @@ export function GameEngineCanvas({
         paperPlaneMesh.rotation.z = paperPlaneState.landed ? 0.15 : Math.sin(paperPlaneState.age * 9) * 0.25;
         if (planeStep.justLanded) {
           audio.playClick();
-          // Distract Victor snitch AI if throwing paper airplane near him!
+          let distractedTarget = false;
+          // Distract Victor snitch / race AI if throwing paper airplane near him!
           for (const npcActor of npcActors) {
+            if (npcActor.def.id === 'victor' && missionState.victorExpelledInL9) {
+              continue;
+            }
             if (npcActor.def.behavior === 'rival_snitch') {
               const dPlane = Math.hypot(npcActor.x - paperPlaneState.x, npcActor.z - paperPlaneState.z);
               if (dPlane <= 11.5) {
+                distractedTarget = true;
                 npcActor.distractTimer = 6.5;
+                if (missionState.mission?.type === 'timed_race') {
+                  missionState.victorDistractTimer = 5.5;
+                  missionState.paperPlaneHintTimer = 0;
+                }
                 npcLineSpeaker = npcActor.def.name;
                 npcLineText = npcActor.def.dialogueLines[1] ?? 'Wait—who threw a paper airplane?!';
                 npcLineTimer = 4.0;
@@ -2625,6 +3638,10 @@ export function GameEngineCanvas({
             }
           }
           if (phaseRef.current === 'playing' && lockdownTriggered && activeLevel.id !== 0) {
+            const dLec = Math.hypot(madukaBrain.x - paperPlaneState.x, madukaBrain.z - paperPlaneState.z);
+            if (dLec <= 14.5) {
+              distractedTarget = true;
+            }
             madukaBrain = {
               ...madukaBrain,
               aiState: 'INVESTIGATE',
@@ -2635,6 +3652,12 @@ export function GameEngineCanvas({
               activeLine: PLAYFUL_MADUKA_LINES.throw_plane[0],
               lineTimer: 3.8,
             };
+          }
+          const planeBonus = notifyPaperPlaneDistract(missionState, distractedTarget);
+          if (planeBonus.awardedBonus) {
+            npcLineSpeaker = 'PAPER PLANE DECOY! (+35 MERIT)';
+            npcLineText = 'Clean toss! Coker and Victor took the origami bait!';
+            npcLineTimer = 4.4;
           }
         }
       }
@@ -2749,7 +3772,7 @@ export function GameEngineCanvas({
         titleLecturer.group.rotation.y = 0.35 + Math.sin(titleOrbitAngle * 1.4) * 0.12;
         titleLecturer.leftLeg.rotation.x = 0;
         titleLecturer.rightLeg.rotation.x = 0;
-      } else if (phaseRef.current === 'playing') {
+      } else if (phaseRef.current === 'playing' && !missionState.activeChoiceModal) {
         elapsedSeconds += dt;
 
         // Laptop Keyboard Camera Look (J/L turn yaw, I/K tilt pitch)
@@ -2819,6 +3842,7 @@ export function GameEngineCanvas({
           activeLevel.colliders,
           dt,
           activeLevel.carpetZones,
+          activeLevel.worldBounds ?? WORLD_BOUNDS,
         );
         queuedJump = false;
         queuedRoll = false;
@@ -2983,6 +4007,7 @@ export function GameEngineCanvas({
           physicsState.footY + 0.85,
           effectiveMode === '1p' ? 0.22 : 0.3,
           activeLevel.colliders,
+          activeLevel.worldBounds ?? WORLD_BOUNDS,
         );
         const desiredY = worldEyeY + camOffsetUp + bob.vertical;
 
@@ -2997,40 +4022,96 @@ export function GameEngineCanvas({
         camera.rotation.x = playerPitch;
         camera.rotation.z = camRoll;
 
-        // Animate NPCs + Victor Snitch Patrol AI
+        // Animate & Roam Participating NPCs + Snitch Patrol AI + Nearest Ally / Any-NPC Distance (Zero-GC)
+        let nearestAllyDistance = Infinity;
+        let nearestAnyNpcDist = Infinity;
         for (const npcActor of npcActors) {
+          if (npcActor.def.id === 'victor' && missionState.victorExpelledInL9) {
+            npcActor.visual.group.visible = false;
+            continue;
+          }
+          npcActor.visual.group.visible = true;
           if (npcActor.distractTimer > 0) npcActor.distractTimer = Math.max(0, npcActor.distractTimer - dt);
           if (npcActor.snitchCooldown > 0) npcActor.snitchCooldown = Math.max(0, npcActor.snitchCooldown - dt);
 
           const idleBob = Math.sin(elapsedSeconds * 2.4 + npcActor.def.x) * 0.02;
           npcActor.visual.bodyPivot.position.y = idleBob;
+          const distP = Math.hypot(playerX - npcActor.x, playerZ - npcActor.z);
+          if (distP < nearestAnyNpcDist) {
+            nearestAnyNpcDist = distP;
+          }
+          if (npcActor.def.behavior !== 'rival_snitch' && distP < nearestAllyDistance) {
+            nearestAllyDistance = distP;
+          }
+          const distMadukaToNpc = Math.hypot(madukaBrain.x - npcActor.x, madukaBrain.z - npcActor.z);
+          const nearPlayerTalkPause = npcActor.def.behavior !== 'rival_snitch' && distP < 2.6;
 
-          if (npcActor.def.behavior === 'rival_snitch' && npcActor.def.patrolSpan) {
-            if (npcActor.distractTimer <= 0) {
-              const spd = npcActor.def.patrolSpeed ?? 2.4;
-              const offset = Math.sin(elapsedSeconds * (spd / Math.max(1, npcActor.def.patrolSpan)) * 2.0) * npcActor.def.patrolSpan;
-              const prevPos = npcActor.def.patrolAxis === 'z' ? npcActor.z : npcActor.x;
-              if (npcActor.def.patrolAxis === 'z') {
-                npcActor.z = npcActor.def.z + offset;
-              } else {
-                npcActor.x = npcActor.def.x + offset;
-              }
-              const deltaP = (npcActor.def.patrolAxis === 'z' ? npcActor.z : npcActor.x) - prevPos;
-              npcActor.yaw = npcActor.def.patrolAxis === 'z'
-                ? deltaP >= 0 ? 0 : Math.PI
-                : deltaP >= 0 ? Math.PI / 2 : -Math.PI / 2;
-              const stride = Math.sin(elapsedSeconds * 7.5) * 0.35;
+          if (missionState.mission?.type === 'timed_race' && npcActor.def.id === 'victor') {
+            npcActor.x = missionState.victorX;
+            npcActor.z = missionState.victorZ;
+            npcActor.yaw = missionState.victorYaw;
+            if (!missionState.victorFinished && missionState.victorDistractTimer <= 0) {
+              const stride = Math.sin(elapsedSeconds * 8.2) * 0.36;
               npcActor.visual.leftLeg.rotation.x = stride;
               npcActor.visual.rightLeg.rotation.x = -stride;
+            } else {
+              npcActor.visual.leftLeg.rotation.x *= 0.8;
+              npcActor.visual.rightLeg.rotation.x *= 0.8;
+            }
+          } else if (npcActor.def.patrolSpan && npcActor.distractTimer <= 0 && !nearPlayerTalkPause) {
+            const spd = npcActor.def.patrolSpeed ?? (npcActor.def.behavior === 'rival_snitch' ? 2.2 : 1.35);
+            const offset =
+              Math.sin(elapsedSeconds * (spd / Math.max(1, npcActor.def.patrolSpan)) * 1.8) *
+              npcActor.def.patrolSpan;
+            const prevX = npcActor.x;
+            const prevZ = npcActor.z;
+            const targetX = npcActor.def.patrolAxis === 'x' ? npcActor.def.x + offset : npcActor.def.x;
+            const targetZ = npcActor.def.patrolAxis === 'z' ? npcActor.def.z + offset : npcActor.def.z;
+            const slidNpc = resolvePlayerCollision(
+              targetX,
+              targetZ,
+              0.36,
+              activeLevel.colliders,
+              undefined,
+              activeLevel.worldBounds ?? WORLD_BOUNDS,
+            );
+            npcActor.x = slidNpc.x;
+            npcActor.z = slidNpc.z;
+            const dxMove = npcActor.x - prevX;
+            const dzMove = npcActor.z - prevZ;
+            if (Math.hypot(dxMove, dzMove) > 0.002) {
+              npcActor.yaw = Math.atan2(dxMove, dzMove);
+              const stride = Math.sin(elapsedSeconds * (npcActor.def.behavior === 'rival_snitch' ? 7.5 : 5.5)) * 0.32;
+              npcActor.visual.leftLeg.rotation.x = stride;
+              npcActor.visual.rightLeg.rotation.x = -stride;
+            } else {
+              npcActor.visual.leftLeg.rotation.x *= 0.8;
+              npcActor.visual.rightLeg.rotation.x *= 0.8;
+            }
+          } else {
+            npcActor.visual.leftLeg.rotation.x *= 0.8;
+            npcActor.visual.rightLeg.rotation.x *= 0.8;
+            if (npcActor.def.behavior !== 'rival_snitch' && distP < 5.5) {
+              npcActor.yaw = Math.atan2(playerX - npcActor.x, playerZ - npcActor.z);
+            }
+          }
 
-              // Snitch check if Victor sees player
-              const dPlayer = Math.hypot(playerX - npcActor.x, playerZ - npcActor.z);
-              if (
-                !hiddenInLockerId &&
-                dPlayer <= 7.5 &&
-                npcActor.snitchCooldown <= 0 &&
-                hasLineOfSight(npcActor.x, npcActor.z, playerX, playerZ, crouching, activeLevel.colliders)
-              ) {
+          // Helpful allies wave/react excitedly when Prof. Maduka sprints close by
+          if (npcActor.def.behavior !== 'rival_snitch' && lockdownTriggered && madukaBrain.aiState === 'CHASE' && distMadukaToNpc < 6.0) {
+            npcActor.visual.rightArm.rotation.x = -2.1 + Math.sin(elapsedSeconds * 11) * 0.35;
+          } else {
+            npcActor.visual.rightArm.rotation.x *= 0.85;
+          }
+
+          // Snitch behavior: warns verbally during break, snitches to Maduka once lockdown/chase begins
+          if (npcActor.def.behavior === 'rival_snitch' && npcActor.distractTimer <= 0) {
+            if (
+              !hiddenInLockerId &&
+              distP <= 7.5 &&
+              npcActor.snitchCooldown <= 0 &&
+              hasLineOfSight(npcActor.x, npcActor.z, playerX, playerZ, crouching, activeLevel.colliders)
+            ) {
+              if (lockdownTriggered) {
                 npcActor.snitchCooldown = 5.5;
                 alertsTriggered += 1;
                 audio.playAlertStinger();
@@ -3048,21 +4129,17 @@ export function GameEngineCanvas({
                   activeLine: activeLecturer.lines.snitchAlert,
                   lineTimer: 3.5,
                 };
+              } else if (distP <= 4.2) {
+                npcActor.snitchCooldown = 9.0;
+                npcLineSpeaker = `${npcActor.def.name} · ${npcActor.def.role}`;
+                npcLineText = 'Enjoy your 2:00 break while it lasts—the second the bell rings I am calling Maduka!';
+                npcLineTimer = 3.5;
               }
-            } else {
-              npcActor.visual.leftLeg.rotation.x *= 0.8;
-              npcActor.visual.rightLeg.rotation.x *= 0.8;
-            }
-            npcActor.visual.group.position.set(npcActor.x, 0, npcActor.z);
-            npcActor.visual.group.rotation.y = npcActor.yaw;
-          } else {
-            // Friendly Blackwood NPCs subtly turn toward nearby player
-            const distP = Math.hypot(playerX - npcActor.x, playerZ - npcActor.z);
-            if (distP < 5.5) {
-              const lookAngle = Math.atan2(playerX - npcActor.x, playerZ - npcActor.z);
-              npcActor.visual.group.rotation.y = lookAngle;
             }
           }
+
+          npcActor.visual.group.position.set(npcActor.x, 0, npcActor.z);
+          npcActor.visual.group.rotation.y = npcActor.yaw;
         }
 
         // Step Sweeping Security / Clocktower Hazard Beams
@@ -3091,6 +4168,7 @@ export function GameEngineCanvas({
                 beamHitCooldown = 1.8;
                 stamina = Math.max(0, stamina - 20);
                 alertsTriggered += 1;
+                notifyBeamHit(missionState);
                 audio.playAlertStinger();
                 if (lockdownTriggered) {
                   const activeLecturer = getLecturerDef(lecturerIdRef.current);
@@ -3110,17 +4188,143 @@ export function GameEngineCanvas({
           }
         }
 
-        // Step Active Lecturer AI (10 Class Lecturers + Principal Chief O. Blackwood)
-        // Orientation (id: 0) keeps Prof. Maduka peacefully observing at his lectern
+        // Step Confessional auto-fade timer & Mission runtime rules (L1-L10) BEFORE lecturer AI so helper-bot noise feeds straight into perception
+        if (confessionalTimer > 0) {
+          confessionalTimer = Math.max(0, confessionalTimer - dt);
+          if (confessionalTimer === 0) activeConfessional = null;
+        }
+        let missionBotNoiseRadius = 0;
+        let missionRaceTimedOut = false;
+        if (phaseRef.current === 'playing') {
+          const mStep = stepMissionRuntime(missionState, {
+            dt,
+            playerX,
+            playerZ,
+            playerHidden: Boolean(hiddenInLockerId),
+            playerSprinting: wantSprint,
+            grounded,
+            surface: currentSurface,
+            nearestAllyDistance,
+            lecturerState: madukaBrain.aiState,
+            lockdownTriggered,
+            alertsTriggered,
+            level: activeLevel,
+            difficulty: difficultyRef.current,
+          });
+          solitaryWarningActive = mStep.solitaryWarning;
+          missionBotNoiseRadius = mStep.helperBotNoiseRadius ?? 0;
+
+          if (repairBotVisual) {
+            repairBotVisual.group.position.set(missionState.botX, 0, missionState.botZ);
+            repairBotVisual.group.rotation.y = missionState.botYaw;
+            repairBotVisual.antenna.rotation.y += dt * (missionState.botReprogrammed ? 3.2 : 8.5);
+          }
+
+          if (helperBotVisual) {
+            helperBotVisual.group.position.set(missionState.helperBotX, 0, missionState.helperBotZ);
+            helperBotVisual.group.rotation.y = missionState.helperBotYaw;
+            helperBotVisual.antenna.rotation.y += dt * (missionState.helperBotPaused ? 0.6 : 6.0);
+            helperBotVisual.lamp.intensity = missionState.helperBotPaused
+              ? 1.4
+              : 5.8 + Math.sin(missionState.helperBotPulseTimer * 6.5) * 0.6;
+          }
+
+          if (mStep.triggerObjectionFlash && objectionSpotlightMesh && objectionPointLight) {
+            objectionSpotlightMesh.position.set(playerX, 2.3, playerZ);
+            objectionSpotlightMesh.visible = true;
+            objectionPointLight.position.set(playerX, 3.2, playerZ);
+            objectionPointLight.intensity = 9.0;
+          } else if (objectionSpotlightMesh && objectionPointLight) {
+            const flashActive = missionState.objectionFlashTimer > 0;
+            objectionSpotlightMesh.visible = flashActive;
+            objectionPointLight.intensity = flashActive ? missionState.objectionFlashTimer * 5.5 : 0;
+          }
+
+          if (mStep.botDecoyAt) {
+            madukaBrain = {
+              ...madukaBrain,
+              aiState: 'INVESTIGATE',
+              targetX: mStep.botDecoyAt.x,
+              targetZ: mStep.botDecoyAt.z,
+              suspicion: Math.max(madukaBrain.suspicion, 52),
+              stateTimer: 5.0,
+              activeLine: 'WHO REPROGRAMMED MY REPAIR-BOT?!',
+              lineTimer: 3.4,
+            };
+          }
+
+          if (mStep.toastText) {
+            npcLineSpeaker = mStep.toastSpeaker ?? `${activeLevel.shortCode} MISSION`;
+            npcLineText = mStep.toastText;
+            npcLineTimer = 4.6;
+          }
+          if (mStep.triggerBell) {
+            audio.playLockdownBell();
+          }
+          if (mStep.forceAlertSpike) {
+            alertsTriggered += 1;
+            audio.playAlertStinger();
+            madukaBrain = {
+              ...madukaBrain,
+              aiState: 'INVESTIGATE',
+              targetX: playerX,
+              targetZ: playerZ,
+              suspicion: Math.min(100, madukaBrain.suspicion + mStep.forceAlertSpike),
+              stateTimer: 5.5,
+            };
+          }
+          if (mStep.lecturerLine) {
+            madukaBrain = {
+              ...madukaBrain,
+              activeLine: mStep.lecturerLine,
+              lineTimer: 4.0,
+            };
+          }
+          if (mStep.triggerRaceFail) {
+            missionRaceTimedOut = true;
+            document.exitPointerLock?.();
+            onPhaseChangeRef.current('gameover', buildHudSnapshot(null, null, 'race_timeout'));
+          }
+        }
+
+        // Step Active Lecturer AI + 2-Minute Break Timer (Level 1 Faculty of IT)
         const activeLecturer = getLecturerDef(lecturerIdRef.current);
         const activeLecturerVisual = showActiveLecturerVisual(activeLecturer.id);
 
-        if (madukaBrain.lineTimer > 0 && activeLevel.id === 0) {
+        if (!missionRaceTimedOut && breakSecondsRemaining !== null && breakSecondsRemaining > 0) {
+          breakSecondsRemaining = Math.max(0, breakSecondsRemaining - dt);
+          madukaBrain.yaw = activeLevel.madukaSpawn.yaw + Math.sin(elapsedSeconds * 0.9) * 0.28;
+          if (madukaBrain.lineTimer > 0) {
+            madukaBrain.lineTimer = Math.max(0, madukaBrain.lineTimer - dt);
+            if (madukaBrain.lineTimer === 0) madukaBrain.activeLine = null;
+          }
+          activeLecturerVisual.leftLeg.rotation.x *= 0.85;
+          activeLecturerVisual.rightLeg.rotation.x *= 0.85;
+
+          if (breakSecondsRemaining === 0 && !lockdownTriggered) {
+            lockdownTriggered = true;
+            hemiLight.intensity = 0.85;
+            hallLampA.intensity = 3.0;
+            hallLampB.intensity = 2.6;
+            audio.playLockdownBell();
+            audio.playAlertStinger();
+            madukaBrain = {
+              ...madukaBrain,
+              aiState: 'INVESTIGATE',
+              targetX: playerX,
+              targetZ: playerZ,
+              suspicion: 82,
+              stateTimer: 6.5,
+              activeLine: "TIME'S UP! Two-minute break is over — EVERY STUDENT RUN!",
+              lineTimer: 4.8,
+            };
+          }
+        } else if (madukaBrain.lineTimer > 0 && activeLevel.id === 0) {
           madukaBrain.lineTimer = Math.max(0, madukaBrain.lineTimer - dt);
           if (madukaBrain.lineTimer === 0) madukaBrain.activeLine = null;
         }
 
-        if (lockdownTriggered && activeLevel.id !== 0) {
+        if (!missionRaceTimedOut && lockdownTriggered && activeLevel.id !== 0) {
           const prevX = madukaBrain.x;
           const prevZ = madukaBrain.z;
           const aiRes = stepMadukaAi(
@@ -3131,8 +4335,9 @@ export function GameEngineCanvas({
               playerCrouching: crouching,
               playerHidden: Boolean(hiddenInLockerId),
               flashlightOn,
-              hallLit: powerRestored,
-              noiseRadius,
+              hallLit: powerRestored || Boolean(activeLevel.ambientLit),
+              noiseRadius: Math.max(noiseRadius, missionBotNoiseRadius),
+              nearNpc: nearestAnyNpcDist <= 5.5,
             },
             difficultyRef.current,
             dt,
@@ -3140,6 +4345,8 @@ export function GameEngineCanvas({
             activeLevel.patrolRoute,
             activeLevel.madukaSpeedMultiplier * activeLecturer.speedMultiplier,
             activeLecturer.lines,
+            activeLevel.worldBounds ?? WORLD_BOUNDS,
+            activeLecturer.aiOverride,
           );
           madukaBrain = aiRes.next;
 
@@ -3233,6 +4440,11 @@ export function GameEngineCanvas({
       renderer.domElement.removeEventListener('touchend', onTouchEnd);
       renderer.domElement.removeEventListener('touchcancel', onTouchEnd);
       audio.dispose();
+      while (levelGroup.children.length > 0) {
+        const child = levelGroup.children[0];
+        levelGroup.remove(child);
+        disposeLevelChild(child);
+      }
       floorTex.dispose();
       activeChalkTex?.dispose();
       renderer.dispose();

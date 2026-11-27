@@ -5,6 +5,7 @@ import { GameHudSnapshot, GamePhase } from '../game/types';
 interface GameModalsProps {
   phase: GamePhase;
   hud: GameHudSnapshot;
+  showConfessionals?: boolean;
   onResume: () => void;
   onRestart: () => void;
   onNextLevel: () => void;
@@ -14,6 +15,7 @@ interface GameModalsProps {
 export function GameModals({
   phase,
   hud,
+  showConfessionals = true,
   onResume,
   onRestart,
   onNextLevel,
@@ -25,6 +27,7 @@ export function GameModals({
 
   const isVictory = phase === 'victory';
   const isCaught = phase === 'gameover';
+  const isRaceTimeout = isCaught && hud.endingKind === 'race_timeout';
   const levelDef = getLevelDef(hud.levelId);
   const lecturerDef = getLecturerDef(hud.lecturerId);
   const hasNextLevel = hud.levelId < hud.totalLevels;
@@ -44,24 +47,38 @@ export function GameModals({
               ? hud.levelId === 0
                 ? 'ORIENTATION COMPLETE · SAFE TUTORIAL'
                 : `${levelDef.shortCode} OF ${hud.totalLevels} COMPLETE · ${levelDef.gimmickTag}`
-              : isCaught
-                ? `${levelDef.shortCode} · ${lecturerDef.courseCode} DETENTION`
-                : `${levelDef.shortCode} · GAME PAUSED`}
+              : isRaceTimeout
+                ? `${levelDef.shortCode} · ${lecturerDef.courseCode} ELIMINATION BELL`
+                : isCaught
+                  ? `${levelDef.shortCode} · ${lecturerDef.courseCode} DETENTION`
+                  : `${levelDef.shortCode} · GAME PAUSED`}
           </div>
           <h2 className="font-serif text-3xl font-semibold text-[#efece6]">
             {isVictory
               ? levelDef.victoryTitle
-              : isCaught
-                ? `Caught by ${lecturerDef.shortName}`
-                : 'Class Suspended'}
+              : isRaceTimeout
+                ? 'Eliminated at the Bell'
+                : isCaught
+                  ? `Caught by ${lecturerDef.shortName}`
+                  : 'Class Suspended'}
           </h2>
           <p className="text-sm text-[#b8c0c8] leading-relaxed">
             {isVictory
               ? levelDef.victorySummary
-              : isCaught
-                ? `“${lecturerDef.lines.caught}”`
-                : `Tip: ${levelDef.crazyTwist} (Hunter: ${lecturerDef.name})`}
+              : isRaceTimeout
+                ? 'The Elimination Bell sounded before you crossed the South Exit! Throw a Paper Airplane to stall Victor and vault the desk bridge.'
+                : isCaught
+                  ? `“${lecturerDef.lines.caught}”`
+                  : `Tip: ${levelDef.crazyTwist} (Hunter: ${lecturerDef.name})`}
           </p>
+          {isVictory && showConfessionals && hud.confessional?.timing === 'end' && (
+            <div className="mt-2 p-2.5 rounded bg-[#0a0d12] border border-[#d99b43]/40 text-xs text-[#efece6] italic">
+              <span className="not-italic font-mono text-[10px] text-[#d99b43] block mb-0.5">
+                REC · {hud.confessional.speaker}
+              </span>
+              “{hud.confessional.text}”
+            </div>
+          )}
           {isVictory && nextLevelDef && nextLecturerDef && (
             <div className="text-xs font-mono text-[#34d399] pt-1">
               Unlocked {nextLevelDef.shortCode}: {nextLevelDef.title} ({nextLecturerDef.shortName})
@@ -70,7 +87,7 @@ export function GameModals({
         </div>
 
         {/* Run Metrics (tabular-nums) */}
-        <div className="grid grid-cols-3 gap-3">
+        <div className="grid grid-cols-2 sm:grid-cols-4 gap-2.5">
           <div className="bg-[#0a0d12] border border-white/10 rounded p-3">
             <div className="text-[11px] font-mono text-[#89929c]">TIME</div>
             <div className="font-mono text-lg font-medium text-[#efece6] tabular-nums mt-0.5">
@@ -87,6 +104,15 @@ export function GameModals({
             <div className="text-[11px] font-mono text-[#89929c]">ALLIES</div>
             <div className="font-mono text-lg font-medium text-[#efece6] tabular-nums mt-0.5">
               {hud.npcsTalkedCount}/{hud.npcsTotalCount}
+            </div>
+          </div>
+          <div className="bg-[#0a0d12] border border-white/10 rounded p-3">
+            <div className="text-[11px] font-mono text-[#89929c]">MERIT</div>
+            <div
+              data-testid="modal-merit-earned"
+              className="font-mono text-lg font-medium text-[#fbbf24] tabular-nums mt-0.5"
+            >
+              +{hud.meritEarnedRun}
             </div>
           </div>
         </div>

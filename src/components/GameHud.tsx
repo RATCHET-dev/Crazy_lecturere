@@ -3,6 +3,7 @@ import { AvatarEmoteId, getAvatarDef } from '../game/avatarSystem';
 import { ControlSettings, computeJoystickVector } from '../game/controls';
 import { GameHudSnapshot, ProtagonistProfile } from '../game/types';
 import { AvatarFaceBadge } from './AvatarFaceBadge';
+import { ConfessionalOverlay } from './ConfessionalOverlay';
 
 interface GameHudProps {
   hud: GameHudSnapshot;
@@ -18,6 +19,9 @@ interface GameHudProps {
   onToggleCrouch: () => void;
   onToggleSprint: () => void;
   onToggleFlashlight: () => void;
+  onDismissConfessional: () => void;
+  onResolveMissionChoice: (optionId: string) => void;
+  onDismissMissionChoice: () => void;
   onMobileMove: (mx: number, my: number) => void;
   onMobileLook: (dx: number, dy: number) => void;
   onMobileSprint: (sprinting: boolean) => void;
@@ -39,6 +43,9 @@ export function GameHud({
   onToggleCrouch,
   onToggleSprint,
   onToggleFlashlight,
+  onDismissConfessional,
+  onResolveMissionChoice,
+  onDismissMissionChoice,
   onMobileMove,
   onMobileSprint,
   onJump,
@@ -120,6 +127,26 @@ export function GameHud({
         />
       )}
 
+      {/* L4 Courtroom Tribunal Spotlight Objection Banner */}
+      {hud.objectionFlash && (
+        <div
+          data-testid="hud-objection-flash"
+          className="fixed inset-0 pointer-events-none z-20 flex items-start justify-center pt-16 sm:pt-20 px-4"
+          style={{
+            boxShadow: 'inset 0 0 110px rgba(245, 158, 11, 0.45)',
+          }}
+        >
+          <div className="bg-[#1a1108]/95 border-2 border-[#f59e0b] rounded-lg px-4 py-2 text-center shadow-2xl">
+            <div className="text-xs sm:text-sm font-mono font-bold tracking-widest text-[#fbbf24]">
+              OBJECTION! · RULE BROKEN
+            </div>
+            <div className="text-[11px] sm:text-xs text-[#fef3c7] mt-0.5">
+              No sprinting inside the Tribunal Aisle — Dr. Nwankwo spotted your spotlight!
+            </div>
+          </div>
+        </div>
+      )}
+
       {/* Top Bar: Responsive Flex Row so Objective Card never collides with Timer/Utility buttons */}
       <div className="fixed top-2.5 sm:top-4 inset-x-2.5 sm:inset-x-4 flex items-start justify-between gap-2">
         <div className="flex-1 sm:flex-initial min-w-0 max-w-sm flex flex-col gap-1.5">
@@ -128,17 +155,75 @@ export function GameHud({
               <span className="shrink-0 font-semibold">
                 {hud.levelId === 0 ? 'LVL 00 · TUTORIAL' : `LVL ${hud.levelId}/${hud.totalLevels}`}
               </span>
-              <span aria-hidden="true" className="hidden sm:inline">·</span>
-              <span className="truncate hidden sm:inline">{hud.levelTitle}</span>
               <span aria-hidden="true">·</span>
-              <span className="shrink-0">RANK {hud.rank}</span>
+              <span data-testid="hud-merit-points" className="shrink-0 font-semibold tabular-nums text-[#fbbf24]">
+                MERIT {hud.meritPoints}
+              </span>
               <span aria-hidden="true">·</span>
               <span className="shrink-0 text-[#9aa3ad]">
                 NPC {hud.npcsTalkedCount}/{hud.npcsTotalCount}
               </span>
+              {hud.missionProgress && (
+                <>
+                  <span aria-hidden="true">·</span>
+                  <span className="shrink-0 text-[#38bdf8] font-semibold tabular-nums">
+                    {hud.missionProgress}
+                  </span>
+                </>
+              )}
+              {hud.raceTimerSeconds !== null && (
+                <>
+                  <span aria-hidden="true">·</span>
+                  <span
+                    data-testid="hud-race-timer"
+                    className={`shrink-0 font-semibold tabular-nums px-1.5 py-0.5 rounded ${
+                      hud.raceTimerSeconds <= 15
+                        ? 'bg-[#2a1215] text-[#ef4444] border border-[#ef4444]/50'
+                        : 'bg-[#231b10] text-[#fbbf24] border border-[#d99b43]/40'
+                    }`}
+                  >
+                    BELL {Math.floor(hud.raceTimerSeconds / 60)}:
+                    {String(hud.raceTimerSeconds % 60).padStart(2, '0')}
+                  </span>
+                </>
+              )}
+              {hud.solitaryWarning && (
+                <>
+                  <span aria-hidden="true">·</span>
+                  <span
+                    data-testid="hud-solitary-warning"
+                    className="shrink-0 font-semibold px-1.5 py-0.5 rounded bg-[#2a1215] text-[#f87171] border border-[#ef4444]/50"
+                  >
+                    ALONE RISK
+                  </span>
+                </>
+              )}
+              {hud.breakSecondsRemaining !== null && (
+                <>
+                  <span aria-hidden="true">·</span>
+                  <span
+                    data-testid="hud-break-timer"
+                    className={`shrink-0 font-semibold tabular-nums px-1.5 py-0.5 rounded ${
+                      hud.breakSecondsRemaining > 0
+                        ? 'bg-[#102924] text-[#34d399] border border-[#34d399]/40'
+                        : 'bg-[#2a1215] text-[#ef4444] border border-[#ef4444]/50'
+                    }`}
+                  >
+                    {hud.breakSecondsRemaining > 0
+                      ? `BREAK ${Math.floor(hud.breakSecondsRemaining / 60)}:${String(
+                          hud.breakSecondsRemaining % 60,
+                        ).padStart(2, '0')}`
+                      : 'CHASE ACTIVE'}
+                  </span>
+                </>
+              )}
             </div>
-            <div className="text-[11px] sm:text-sm font-medium text-[#efece6] mt-0.5 leading-snug">
-              {hud.objectiveText}
+            <div
+              data-testid="hud-mission-line"
+              title={hud.missionLine}
+              className="text-[11px] sm:text-sm font-medium text-[#efece6] mt-0.5 truncate whitespace-nowrap overflow-hidden text-ellipsis"
+            >
+              {hud.missionLine}
             </div>
           </div>
 
@@ -378,6 +463,21 @@ export function GameHud({
                 />
               </label>
 
+              <label className="flex items-center justify-between gap-2 text-[11px] text-[#cfd4da] cursor-pointer">
+                <span>Show Confessionals</span>
+                <input
+                  type="checkbox"
+                  checked={controlSettings.showConfessionals}
+                  onChange={(e) =>
+                    onControlSettingsChange({
+                      ...controlSettings,
+                      showConfessionals: e.target.checked,
+                    })
+                  }
+                  className="accent-[#d99b43]"
+                />
+              </label>
+
               <label className="hidden md:flex items-center justify-between gap-2 text-[11px] text-[#cfd4da] cursor-pointer">
                 <span>Show Touch Controls Overlay</span>
                 <input
@@ -398,6 +498,68 @@ export function GameHud({
         </div>
       </div>
 
+      {/* Reality-Show Student Confessional Cam Caption */}
+      <ConfessionalOverlay
+        confessional={hud.confessional}
+        enabled={controlSettings.showConfessionals}
+        onSkip={onDismissConfessional}
+      />
+
+      {/* Interactive Mission Choice Modal (L4 Trial Ally / L7 Audit Confrontation) */}
+      {hud.activeChoiceModal && (
+        <div
+          data-testid="mission-choice-modal"
+          role="dialog"
+          aria-modal="true"
+          aria-label={hud.activeChoiceModal.title}
+          className="fixed inset-0 z-30 flex items-center justify-center bg-black/75 p-3 sm:p-4 pointer-events-auto"
+        >
+          <div className="w-full max-w-lg bg-[#0c0f14]/98 border border-[#d99b43]/55 rounded-xl p-4 sm:p-5 space-y-3 shadow-2xl">
+            <div className="space-y-1">
+              <div className="text-[11px] font-mono uppercase tracking-wider text-[#d99b43]">
+                MISSION DECISION
+              </div>
+              <h2 className="text-base sm:text-lg font-semibold text-[#efece6]">
+                {hud.activeChoiceModal.title}
+              </h2>
+              <p className="text-xs sm:text-sm text-[#cfd4da] leading-snug">
+                {hud.activeChoiceModal.subtitle}
+              </p>
+            </div>
+
+            <div className="space-y-2 pt-1">
+              {hud.activeChoiceModal.options.map((opt) => (
+                <button
+                  key={opt.id}
+                  type="button"
+                  data-testid={`mission-choice-${opt.id}`}
+                  onClick={() => onResolveMissionChoice(opt.id)}
+                  className="w-full min-h-[52px] text-left px-3.5 py-2.5 rounded-lg bg-[#151b24] hover:bg-[#1d2531] active:scale-[0.99] border border-white/15 hover:border-[#d99b43] transition-colors cursor-pointer"
+                >
+                  <div className="text-xs sm:text-sm font-semibold text-[#efece6]">
+                    {opt.label}
+                  </div>
+                  <div className="text-[11px] sm:text-xs text-[#9aa3ad] mt-0.5 leading-snug">
+                    {opt.detail}
+                  </div>
+                </button>
+              ))}
+            </div>
+
+            <div className="flex justify-end pt-1 border-t border-white/10">
+              <button
+                type="button"
+                data-testid="mission-choice-dismiss"
+                onClick={onDismissMissionChoice}
+                className="min-h-[38px] px-3 py-1.5 text-xs font-mono text-[#9aa3ad] hover:text-[#efece6] rounded-md border border-white/10 hover:border-white/25 cursor-pointer"
+              >
+                Decide Later
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
       {/* Exact Center Crosshair & Interaction Prompt */}
       <div className="fixed left-1/2 top-1/2 -translate-x-1/2 -translate-y-1/2 flex flex-col items-center gap-3">
         <div
@@ -415,10 +577,24 @@ export function GameHud({
             }}
             className="pointer-events-auto px-3.5 py-1.5 text-xs font-medium bg-[#0c0f14]/92 border border-[#d99b43]/60 text-[#efece6] rounded-md whitespace-nowrap cursor-pointer"
           >
-            {hud.nearPrompt}
+            {forceTouchHud || isCoarseTouchDevice
+              ? hud.nearPrompt.replace(/^\[E\]\s*/, 'Tap: ')
+              : hud.nearPrompt}
           </button>
         )}
       </div>
+
+      {/* Early Paper Plane Tip (L3+) */}
+      {hud.paperPlaneHint && !hud.dialogueText && (
+        <div
+          data-testid="hud-paper-plane-hint"
+          className="fixed bottom-64 md:bottom-20 left-1/2 -translate-x-1/2 w-[min(560px,92vw)] bg-[#0c1419]/92 border border-[#38bdf8]/45 rounded-md px-3.5 py-2 text-center text-[11px] sm:text-xs text-[#e2e8f0]"
+        >
+          {forceTouchHud || isCoarseTouchDevice
+            ? 'Tip: Tap the Plane button to throw a Paper Airplane ahead and stall Victor!'
+            : hud.paperPlaneHint}
+        </div>
+      )}
 
       {/* Active Lecturer / NPC Reactive Dialogue Subtitle */}
       {hud.dialogueText && (
@@ -499,7 +675,11 @@ export function GameHud({
                   : 'text-[#9aa3ad]'
             }
           >
-            {hud.lockdownTriggered ? hud.madukaState : 'LECTURING'}
+            {hud.lockdownTriggered
+              ? hud.madukaState
+              : hud.breakSecondsRemaining !== null && hud.breakSecondsRemaining > 0
+                ? 'ON BREAK'
+                : 'LECTURING'}
           </span>
         </div>
       </div>

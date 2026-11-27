@@ -1,4 +1,4 @@
-import { AabbBox, CarpetZone } from './types';
+import { AabbBox, CarpetZone, WorldBounds } from './types';
 import { WORLD_BOUNDS } from './worldLayout';
 
 export const DEFAULT_CARPET_ZONES: CarpetZone[] = [
@@ -160,9 +160,10 @@ export function resolveHorizontalCollision3D(
   footY: number,
   radius: number,
   colliders: AabbBox[],
+  bounds: WorldBounds = WORLD_BOUNDS,
 ): { x: number; z: number; clippedX: boolean; clippedZ: boolean } {
-  let px = Math.min(Math.max(x, WORLD_BOUNDS.minX + radius), WORLD_BOUNDS.maxX - radius);
-  let pz = Math.min(Math.max(z, WORLD_BOUNDS.minZ + radius), WORLD_BOUNDS.maxZ - radius);
+  let px = Math.min(Math.max(x, bounds.minX + radius), bounds.maxX - radius);
+  let pz = Math.min(Math.max(z, bounds.minZ + radius), bounds.maxZ - radius);
   let clippedX = px !== x;
   let clippedZ = pz !== z;
 
@@ -225,6 +226,7 @@ export function stepPlayerPhysics(
   colliders: AabbBox[],
   dt: number,
   carpetZones: CarpetZone[] = DEFAULT_CARPET_ZONES,
+  bounds: WorldBounds = WORLD_BOUNDS,
 ): PlayerPhysicsStepResult {
   if (input.hiddenInLocker) {
     return {
@@ -391,6 +393,7 @@ export function stepPlayerPhysics(
     footY,
     PHYSICS_CONSTANTS.playerRadius,
     colliders,
+    bounds,
   );
   const distMoved = Math.hypot(resolved.x - x, resolved.z - z);
   x = resolved.x;

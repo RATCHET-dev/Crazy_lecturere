@@ -14,7 +14,6 @@ import {
   ProtagonistProfile,
   SaveGamePayload,
 } from '../game/types';
-import { downloadPrdPdf } from '../prd/pdfExport';
 
 interface TitleScreenProps {
   profile: ProtagonistProfile;
@@ -154,8 +153,11 @@ export function TitleScreen({
             />
             <circle cx="24" cy="14" r="2.2" fill="#d99b43" />
           </svg>
-          <div className="text-xs font-mono tracking-wider text-[#d99b43]">
-            BLACKWOOD UNIVERSITY · 10 LECTURERS + THE PRINCIPAL
+          <div
+            data-testid="title-merit-total"
+            className="text-xs font-mono tracking-wider text-[#d99b43]"
+          >
+            BLACKWOOD UNIVERSITY · 10 LECTURERS + THE PRINCIPAL · {savedRun?.meritPoints ?? 0} MERIT
           </div>
         </div>
 
@@ -379,8 +381,15 @@ export function TitleScreen({
             })}
           </div>
           <div className="text-[11px] text-[#b8c0c8] leading-snug">
-            <span className="text-[#efece6] font-medium">{activeLevel.subtitle}:</span>{' '}
+            <span className="text-[#efece6] font-medium">
+              {activeLevel.mission ? `${activeLevel.mission.title}:` : `${activeLevel.subtitle}:`}
+            </span>{' '}
             {activeLevel.crazyTwist}{' '}
+            {activeLevel.mission && (
+              <span className="text-[#38bdf8] font-mono">
+                [Bonus: {activeLevel.mission.bonusTitle}]
+              </span>
+            )}{' '}
             <span className="text-[#d99b43] font-mono">
               [Cast: {activeLevel.npcs.map((n) => (n.name.startsWith('Mr.') ? n.name : n.name.split(' ')[0])).join(', ')}]
             </span>
@@ -628,6 +637,21 @@ export function TitleScreen({
                   className="accent-[#d99b43]"
                 />
               </label>
+
+              <label className="flex items-center justify-between gap-2 px-2 py-1.5 rounded bg-[#090b0f] border border-white/10 text-[#cfd4da] cursor-pointer sm:col-span-2">
+                <span>Show Confessional Cam Captions</span>
+                <input
+                  type="checkbox"
+                  checked={controlSettings.showConfessionals}
+                  onChange={(e) =>
+                    onControlSettingsChange({
+                      ...controlSettings,
+                      showConfessionals: e.target.checked,
+                    })
+                  }
+                  className="accent-[#d99b43]"
+                />
+              </label>
             </div>
           </section>
         )}
@@ -657,14 +681,6 @@ export function TitleScreen({
             }`}
           >
             {showControls ? 'Hide Controls' : 'Controls'}
-          </button>
-
-          <button
-            type="button"
-            onClick={() => downloadPrdPdf('the-final-lecture-prd.pdf')}
-            className="px-3.5 py-2.5 text-sm font-medium rounded-md border border-white/15 bg-[#0e1116]/90 text-[#cfd4da] hover:border-white/35 hover:text-[#efece6] transition-colors cursor-pointer whitespace-nowrap"
-          >
-            Export PRD PDF
           </button>
         </div>
 

@@ -1,5 +1,4 @@
-import { MadukaAiState, StudentRank } from './types';
-import { AabbBox } from './types';
+import { MadukaAiState, StudentRank, AabbBox, WorldBounds } from './types';
 
 export type AvatarId = 'tunde' | 'amara' | 'daniel' | 'victor';
 export type AvatarExpression =
@@ -149,6 +148,7 @@ export function stepPaperAirplane(
   plane: PaperAirplaneState,
   dt: number,
   colliders: AabbBox[],
+  bounds: WorldBounds = { minX: -11.4, maxX: 11.4, minZ: -12.0, maxZ: 12.0 },
 ): { next: PaperAirplaneState; justLanded: boolean } {
   if (!plane.active) {
     return { next: plane, justLanded: false };
@@ -174,7 +174,8 @@ export function stepPaperAirplane(
   const nz = plane.z + vz * dt;
 
   // Check collision against walls/pillars/lockers above desk height, or floor
-  let hitWall = nx < -11.4 || nx > 11.4 || nz < -12.0 || nz > 12.0;
+  let hitWall =
+    nx < bounds.minX || nx > bounds.maxX || nz < bounds.minZ || nz > bounds.maxZ;
   if (!hitWall) {
     for (const box of colliders) {
       if (nx >= box.minX && nx <= box.maxX && nz >= box.minZ && nz <= box.maxZ && ny <= box.height) {

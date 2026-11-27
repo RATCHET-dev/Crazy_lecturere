@@ -26,6 +26,76 @@ export const ITEM_CATALOG: Record<ItemId, InventoryItem> = {
     name: 'Alkaline Cell',
     description: 'Restores +45% flashlight battery charge.',
   },
+  soc_book_durkheim: {
+    id: 'soc_book_durkheim',
+    name: 'Book I: Queue Etiquette',
+    description: 'Sociology Vol I — Required 1st in the Shelf Plaque riddle.',
+  },
+  soc_book_deviance: {
+    id: 'soc_book_deviance',
+    name: 'Book II: Anatomy of Deviance',
+    description: 'Sociology Vol II — Required 2nd in the Shelf Plaque riddle.',
+  },
+  soc_book_herd: {
+    id: 'soc_book_herd',
+    name: 'Book III: Herd Panic',
+    description: 'Sociology Vol III — Required 3rd in the Shelf Plaque riddle.',
+  },
+  law_shortcut_pass: {
+    id: 'law_shortcut_pass',
+    name: 'Tribunal Shortcut Pass',
+    description: "Daniel's bypass clearance allowing quick passage through Sector B.",
+  },
+  nut_ing_pepper: {
+    id: 'nut_ing_pepper',
+    name: 'Scotch Bonnet Peppers',
+    description: 'Cooking Challenge Ingredient 1/4 — Banquet SW island.',
+  },
+  nut_ing_stock: {
+    id: 'nut_ing_stock',
+    name: 'Smoked Crayfish Stock',
+    description: 'Cooking Challenge Ingredient 2/4 — Banquet SE island.',
+  },
+  nut_ing_rice: {
+    id: 'nut_ing_rice',
+    name: 'Ofada Banquet Rice',
+    description: 'Cooking Challenge Ingredient 3/4 — Banquet NW island.',
+  },
+  nut_ing_spice: {
+    id: 'nut_ing_spice',
+    name: 'Jollof Spice Blend',
+    description: 'Cooking Challenge Ingredient 4/4 — Banquet NE island.',
+  },
+  eco_ledger_clue_1: {
+    id: 'eco_ledger_clue_1',
+    name: 'Ledger Clue I',
+    description: 'Vault Audit Receipt #1 identifying the secret informant department.',
+  },
+  eco_ledger_clue_2: {
+    id: 'eco_ledger_clue_2',
+    name: 'Ledger Clue II',
+    description: 'Vault Audit Receipt #2 revealing the informant wing location.',
+  },
+  eco_ledger_clue_3: {
+    id: 'eco_ledger_clue_3',
+    name: 'Ledger Clue III',
+    description: 'Vault Audit Receipt #3 bearing the informant monogram.',
+  },
+  his_doc_ledger: {
+    id: 'his_doc_ledger',
+    name: 'Merit Origin Ledger (1/3)',
+    description: '1998 Blackwood founding ledger signed solely by Principal O. Blackwood.',
+  },
+  his_doc_blueprint: {
+    id: 'his_doc_blueprint',
+    name: 'Sanctum Surveillance Blueprint (2/3)',
+    description: 'Campus camera & repair-bot schematic routing every feed to the Principal.',
+  },
+  his_doc_memo: {
+    id: 'his_doc_memo',
+    name: 'Principal Merit Decree (3/3)',
+    description: 'Classified mandate proving the Principal created Project Merit to control graduates.',
+  },
 };
 
 export const WORLD_BOUNDS = {
@@ -188,9 +258,10 @@ export function resolvePlayerCollision(
   radius: number,
   colliders: AabbBox[],
   ignoreIds?: Set<string>,
+  bounds: { minX: number; maxX: number; minZ: number; maxZ: number } = WORLD_BOUNDS,
 ): { x: number; z: number } {
-  let px = Math.min(Math.max(x, WORLD_BOUNDS.minX + radius), WORLD_BOUNDS.maxX - radius);
-  let pz = Math.min(Math.max(z, WORLD_BOUNDS.minZ + radius), WORLD_BOUNDS.maxZ - radius);
+  let px = Math.min(Math.max(x, bounds.minX + radius), bounds.maxX - radius);
+  let pz = Math.min(Math.max(z, bounds.minZ + radius), bounds.maxZ - radius);
 
   for (const box of colliders) {
     if (ignoreIds?.has(box.id)) continue;
